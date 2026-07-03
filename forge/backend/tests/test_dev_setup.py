@@ -11,7 +11,6 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 
 import pytest
 
@@ -218,7 +217,10 @@ def test_frontend_dependencies_installed():
 # VAL-FOUND-028: Next.js dev server starts and responds on port 3101
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not _port_open("localhost", 3101), reason="Next.js dev server not running on 3101")
+@pytest.mark.skipif(
+    not _port_open("localhost", 3101),
+    reason="Next.js dev server not running on 3101",
+)
 @pytest.mark.skipif(not _curl_available(), reason="curl not available")
 def test_nextjs_dev_server_responds():
     """VAL-FOUND-028: curl http://localhost:3101 returns HTTP 200 with HTML."""
@@ -247,7 +249,9 @@ def test_repo_directory_structure():
     # docker subdirs
     docker_dir = REPO_ROOT / "docker"
     assert (docker_dir / "postgres" / "init.sql").is_file(), "docker/postgres/init.sql missing"
-    assert (docker_dir / "temporal" / "config.yaml").is_file(), "docker/temporal/config.yaml missing"
+    assert (docker_dir / "temporal" / "config.yaml").is_file(), (
+        "docker/temporal/config.yaml missing"
+    )
     assert (docker_dir / "huly" / "setup.sh").is_file(), "docker/huly/setup.sh missing"
     # backend subdirs
     assert (BACKEND_DIR / "pyproject.toml").is_file(), "backend/pyproject.toml missing"
