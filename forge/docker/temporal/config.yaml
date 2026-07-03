@@ -1,0 +1,15 @@
+# Temporal dynamic configuration (mounted at
+# config/dynamicconfig/docker.yaml inside the temporalio/auto-setup container).
+# Minimal, sane defaults for a single-node development cluster.
+
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
+
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true
+    constraints: {}
+
+frontend.enableUpdateWorkflowExecution:
+  - value: true
+    constraints: {}

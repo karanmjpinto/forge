@@ -1,0 +1,372 @@
+# Forge — Docker Compose
+#
+# Core services (default profile) — always started by `docker compose up -d`:
+#   - forge-postgres  : Knowledge graph + pgvector           (host 5433 -> 5432)
+#   - temporal        : Durable workflow engine, gRPC        (host 7233 -> 7233)
+#   - temporal-ui     : Temporal Web UI                      (host 8080 -> 8080)
+#
+# Huly stack (profile: "huly") — optional task-tracking UI. NOT started by
+# default. The M0 RAM validation determined that the constrained Huly stack
+# (~6GB) cannot fit within the >=6GB headroom budget on this machine, so the
+# lightweight `task_tracking` fallback (see docker/postgres/init.sql) is active
+# instead. The full stack remains defined here (memory-limited, ports remapped
+# so Huly MinIO never uses 9000) and can be started with:
+#   docker compose --profile huly up -d
+#
+# Existing/off-limits services (NOT defined here, reused as-is):
+#   Ollama 11434, Langfuse 3000, Langfuse Postgres 5432, Redis 6379,
+#   ClickHouse 8123/9000, Langfuse MinIO 9090/9091.
+
+name: forge
+
+services:
+  # ===========================================================================
+  # Forge Postgres — knowledge graph + pgvector (also backs Temporal)
+  # ===========================================================================
+  forge-postgres:
+    image: pgvector/pgvector:pg17
+    container_name: forge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: forge
+      POSTGRES_PASSWORD: forge
+      POSTGRES_DB: forge
+    ports:
+      - "5433:5432"
+    volumes:
+      - forge-postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forge -d forge"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ===========================================================================
+  # Temporal server (auto-setup) — persistence backed by forge-postgres
+  # ===========================================================================
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    container_name: forge-temporal
+    restart: unless-stopped
+    depends_on:
+      forge-postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_SEEDS: forge-postgres
+      POSTGRES_USER: forge
+      POSTGRES_PWD: forge
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/docker.yaml
+    ports:
+      - "7233:7233"
+    volumes:
+      - ./docker/temporal/config.yaml:/etc/temporal/config/dynamicconfig/docker.yaml:ro
+    healthcheck:
+      test: ["CMD", "tctl", "--address", "temporal:7233", "cluster", "health"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+
+  # ===========================================================================
+  # Temporal Web UI
+  # ===========================================================================
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    container_name: forge-temporal-ui
+    restart: unless-stopped
+    depends_on:
+      temporal:
+        condition: service_started
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:8080
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/ || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  # ===========================================================================
+  # Huly stack (profile: huly) — optional, memory-limited, ports remapped.
+  # ===========================================================================
+  huly-cockroach:
+    image: cockroachdb/cockroach:latest-v24.2
+    container_name: forge-huly-cockroach
+    profiles: ["huly"]
+    restart: unless-stopped
+    command: start-single-node --insecure
+    mem_limit: 2g
+    ports:
+      - "26257:26257"   # SQL
+      - "26258:8080"    # Cockroach admin UI (remapped off host 8080)
+    volumes:
+      - huly-cockroach-data:/cockroach/cockroach-data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health?ready=1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  huly-redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    container_name: forge-huly-redpanda
+    profiles: ["huly"]
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --smp
+      - "1"
+      - --overprovisioned
+      - --node-id
+      - "0"
+      - --kafka-addr
+      - PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr
+      - PLAINTEXT://huly-redpanda:29092,OUTSIDE://localhost:19092
+      - --pandaproxy-addr
+      - "0.0.0.0:8082"
+    mem_limit: 1g
+    ports:
+      - "19092:9092"    # Kafka API (remapped off host 9092)
+      - "19644:9644"    # Admin API
+    volumes:
+      - huly-redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  huly-elastic:
+    image: elasticsearch:7.14.2
+    container_name: forge-huly-elastic
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      http.cors.enabled: "true"
+      http.cors.allow-origin: "*"
+    mem_limit: 2g
+    ports:
+      - "19200:9200"    # HTTP (remapped off host 9200)
+    volumes:
+      - huly-elastic-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  huly-minio:
+    image: minio/minio:latest
+    container_name: forge-huly-minio
+    profiles: ["huly"]
+    restart: unless-stopped
+    command: server /data --address ":9000" --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    mem_limit: 512m
+    ports:
+      - "19000:9000"    # S3 API — REMAPPED off host 9000 (ClickHouse conflict)
+      - "19001:9001"    # Console
+    volumes:
+      - huly-minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  huly-rekoni:
+    image: hardcoreeng/rekoni-service:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-rekoni
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SECRET: ${HULY_SECRET:-forge-huly-secret}
+    depends_on:
+      - huly-minio
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4004 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  huly-account:
+    image: hardcoreeng/account:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-account
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "3000"
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      DB_URL: postgresql://root@huly-cockroach:26257/defaultdb?sslmode=disable
+      TRANSACTOR_URL: ws://huly-transactor:3333;ws://localhost:3333
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      FRONT_URL: http://huly-front:8080
+      ACCOUNTS_URL: http://huly-account:3000
+      STATS_URL: http://huly-stats:4900
+    depends_on:
+      - huly-cockroach
+      - huly-minio
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  huly-workspace:
+    image: hardcoreeng/workspace:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-workspace
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      DB_URL: postgresql://root@huly-cockroach:26257/defaultdb?sslmode=disable
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      ACCOUNTS_URL: http://huly-account:3000
+      STATS_URL: http://huly-stats:4900
+      QUEUE_CONFIG: huly-redpanda:9092
+    depends_on:
+      - huly-account
+      - huly-redpanda
+    healthcheck:
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  huly-fulltext:
+    image: hardcoreeng/fulltext:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-fulltext
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      ELASTIC_URL: http://huly-elastic:9200
+      DB_URL: postgresql://root@huly-cockroach:26257/defaultdb?sslmode=disable
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      REKONI_URL: http://huly-rekoni:4004
+      ACCOUNTS_URL: http://huly-account:3000
+      STATS_URL: http://huly-stats:4900
+      QUEUE_CONFIG: huly-redpanda:9092
+    depends_on:
+      - huly-elastic
+      - huly-rekoni
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4700 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  huly-stats:
+    image: hardcoreeng/stats:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-stats
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      PORT: "4900"
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4900 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  huly-transactor:
+    image: hardcoreeng/transactor:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-transactor
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "3333"
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      DB_URL: postgresql://root@huly-cockroach:26257/defaultdb?sslmode=disable
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      ACCOUNTS_URL: http://huly-account:3000
+      FULLTEXT_URL: http://huly-fulltext:4700
+      STATS_URL: http://huly-stats:4900
+      QUEUE_CONFIG: huly-redpanda:9092
+    depends_on:
+      - huly-account
+      - huly-redpanda
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3333 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  huly-collaborator:
+    image: hardcoreeng/collaborator:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-collaborator
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      COLLABORATOR_PORT: "3078"
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      ACCOUNTS_URL: http://huly-account:3000
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      STATS_URL: http://huly-stats:4900
+    depends_on:
+      - huly-account
+      - huly-minio
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3078 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  huly-front:
+    image: hardcoreeng/front:${HULY_VERSION:-v0.6.501}
+    container_name: forge-huly-front
+    profiles: ["huly"]
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "8080"
+      SERVER_SECRET: ${HULY_SECRET:-forge-huly-secret}
+      ACCOUNTS_URL: http://localhost:8087
+      REKONI_URL: http://localhost:8087/_rekoni
+      COLLABORATOR_URL: ws://localhost:8087/_collaborator
+      STATS_URL: http://localhost:8087/_stats
+      STORAGE_CONFIG: minio|huly-minio?accessKey=minioadmin&secretKey=minioadmin
+      TITLE: Forge Task Tracking
+    ports:
+      - "8087:8080"     # Huly Web UI
+    depends_on:
+      - huly-account
+      - huly-transactor
+      - huly-collaborator
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  forge-postgres-data:
+  huly-cockroach-data:
+  huly-redpanda-data:
+  huly-elastic-data:
+  huly-minio-data:
