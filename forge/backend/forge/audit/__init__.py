@@ -1,0 +1,47 @@
+"""Audit event logging — append-only recorder for all state transitions.
+
+Every CRUD operation on a knowledge-graph entity emits an immutable audit
+event. The ``audit_events`` table rejects UPDATE/DELETE for the application
+role (enforced at the database level, see init.sql / VAL-REQ-028), so this
+module only ever performs INSERTs.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from forge.models.audit import AuditEvent
+
+ENTITY_REQUIREMENT = "requirement"
+ACTION_CREATED = "created"
+ACTION_UPDATED = "updated"
+ACTION_ARCHIVED = "archived"
+
+
+async def log_event(
+    session: AsyncSession,
+    *,
+    entity_type: str,
+    entity_id: UUID,
+    action: str,
+    actor: str,
+    metadata: dict[str, Any] | None = None,
+) -> AuditEvent:
+    """Insert an immutable audit event row and flush it to the database.
+
+    The caller's session controls the transaction boundary; the audit row is
+    committed atomically with the entity change it records.
+    """
+    event = AuditEvent(
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action,
+        actor=actor,
+        meta=metadata,
+    )
+    session.add(event)
+    await session.flush()
+    return event

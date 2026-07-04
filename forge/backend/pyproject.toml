@@ -67,6 +67,11 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B"]
 
+[tool.ruff.lint.per-file-ignores]
+# FastAPI's `Depends()` and `Query()` in argument defaults is the idiomatic
+# pattern for declaring dependencies/parameters — B008 is a false positive here.
+"forge/api/*.py" = ["B008"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
