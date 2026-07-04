@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #0a0a0a;
+  --foreground: #ededed;
 }
 
 @theme inline {
@@ -12,15 +12,82 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* Visible focus ring for keyboard accessibility (VAL-CROSS-022) */
+:focus-visible {
+  outline: 2px solid #fb923c;
+  outline-offset: 2px;
+}
+
+/* Markdown rendering for PRD content preview / detail */
+.prose-forge {
+  color: #d4d4d8;
+  line-height: 1.6;
+}
+.prose-forge h1,
+.prose-forge h2,
+.prose-forge h3 {
+  color: #fafafa;
+  font-weight: 600;
+  margin-top: 1.25em;
+  margin-bottom: 0.5em;
+}
+.prose-forge h1 { font-size: 1.5em; }
+.prose-forge h2 { font-size: 1.25em; }
+.prose-forge h3 { font-size: 1.1em; }
+.prose-forge p { margin: 0.6em 0; }
+.prose-forge ul,
+.prose-forge ol {
+  margin: 0.6em 0;
+  padding-left: 1.5em;
+}
+.prose-forge ul { list-style: disc; }
+.prose-forge ol { list-style: decimal; }
+.prose-forge li { margin: 0.2em 0; }
+.prose-forge code {
+  background: #18181b;
+  border-radius: 3px;
+  padding: 0.1em 0.35em;
+  font-family: var(--font-geist-mono, monospace);
+  font-size: 0.9em;
+}
+.prose-forge pre {
+  background: #18181b;
+  border: 1px solid #27272a;
+  border-radius: 6px;
+  overflow-x: auto;
+  padding: 0.85em 1em;
+  margin: 0.8em 0;
+}
+.prose-forge pre code {
+  background: transparent;
+  padding: 0;
+}
+.prose-forge blockquote {
+  border-left: 3px solid #52525b;
+  margin: 0.8em 0;
+  padding-left: 1em;
+  color: #a1a1aa;
+}
+.prose-forge a {
+  color: #fb923c;
+  text-decoration: underline;
+}
+.prose-forge strong { color: #fafafa; font-weight: 600; }
+.prose-forge table {
+  border-collapse: collapse;
+  margin: 0.8em 0;
+}
+.prose-forge th,
+.prose-forge td {
+  border: 1px solid #27272a;
+  padding: 0.4em 0.7em;
+}
+.prose-forge th {
+  background: #18181b;
+  font-weight: 600;
 }
