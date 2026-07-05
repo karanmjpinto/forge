@@ -50,3 +50,87 @@ export interface RequirementUpdateInput {
 export interface ApiError {
   detail: string | Record<string, unknown>;
 }
+
+// ---------------------------------------------------------------------------
+// Feature Nodes (Blueprint Engine — M2)
+// ---------------------------------------------------------------------------
+
+export type FeatureNodeStatus =
+  | "proposed"
+  | "approved"
+  | "in_progress"
+  | "done"
+  | "rejected";
+
+export interface FeatureNode {
+  id: string;
+  parent_id: string | null;
+  requirement_id: string;
+  name: string;
+  description: string;
+  architectural_notes: string | null;
+  dependencies: string[] | null;
+  status: string;
+  created_at: string;
+  approved_by: string | null;
+  approved_at: string | null;
+}
+
+export interface FeatureNodeListItem {
+  id: string;
+  parent_id: string | null;
+  requirement_id: string;
+  name: string;
+  status: string;
+  created_at: string;
+}
+
+/**Flat node spec returned in an extraction response (temp IDs pre-approval).*/
+export interface ProposedNodeSpec {
+  temp_id: string;
+  parent_temp_id?: string | null;
+  name: string;
+  description: string;
+  architectural_notes?: string | null;
+  dependencies?: string[];
+  [key: string]: unknown;
+}
+
+export interface ExtractRequest {
+  requirement_id: string;
+}
+
+export interface ExtractResponse {
+  thread_id: string;
+  status: string;
+  proposed_tree: ProposedNodeSpec[];
+  extraction_meta: Record<string, unknown>;
+  error?: string | null;
+}
+
+export interface ApprovalRequest {
+  thread_id: string;
+  approver: string;
+}
+
+export interface ApprovalResponse {
+  status: string;
+  thread_id: string;
+  committed_node_ids?: string[] | null;
+  rejected_node_ids?: string[] | null;
+  error?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Audit Events (read-only query surface)
+// ---------------------------------------------------------------------------
+
+export interface AuditEvent {
+  id: number;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  actor: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}

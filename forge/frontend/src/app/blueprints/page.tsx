@@ -1,16 +1,11 @@
-import { PlaceholderSection } from "@/components/placeholder";
+import { BlueprintView } from "@/components/blueprint-view";
 
 export const metadata = { title: "Blueprints — Forge" };
 
-/**Placeholder for the Blueprint Engine (M2). Reachable from main nav
- * (VAL-CROSS-019) even though not yet implemented.*/
+/**Blueprints page (M2): Feature Node tree viewer with approval/rejection
+ * UI (VAL-BLUEPRINT-002/003/004/005/009/010/016/017). Replaces the M1
+ * placeholder.*/
 
 export default function BlueprintsPage() {
-  return (
-    <PlaceholderSection
-      title="Blueprints"
-      milestone="M2 — Blueprint Engine"
-      description="Given an approved PRD, the Blueprint Engine proposes a Feature Node tree via LLM extraction (LlamaIndex + Ollama) with human-in-the-loop approval."
-    />
-  );
+  return <BlueprintView />;
 }

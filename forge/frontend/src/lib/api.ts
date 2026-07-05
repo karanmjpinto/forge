@@ -5,6 +5,13 @@ configured on the backend to allow the frontend origin (port 3101).
 */
 
 import type {
+  ApprovalRequest,
+  ApprovalResponse,
+  AuditEvent,
+  ExtractRequest,
+  ExtractResponse,
+  FeatureNode,
+  FeatureNodeListItem,
   Requirement,
   RequirementCreateInput,
   RequirementListItem,
@@ -93,4 +100,91 @@ export async function archiveRequirement(
   if (actor) url.searchParams.set("actor", actor);
   const res = await fetch(url.toString(), { method: "DELETE" });
   return handle(res);
+}
+
+// ---------------------------------------------------------------------------
+// Feature Nodes (Blueprint Engine — M2)
+// ---------------------------------------------------------------------------
+
+/**List feature nodes, optionally filtered by requirement_id or status.*/
+export async function listFeatureNodes(params: {
+  requirementId?: string;
+  status?: string;
+} = {}): Promise<FeatureNodeListItem[]> {
+  const url = new URL(`${API_BASE}/api/feature-nodes`);
+  if (params.requirementId)
+    url.searchParams.set("requirement_id", params.requirementId);
+  if (params.status) url.searchParams.set("status", params.status);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<FeatureNodeListItem[]>(res);
+}
+
+/**Retrieve a single feature node by id (full detail).*/
+export async function getFeatureNode(id: string): Promise<FeatureNode> {
+  const res = await fetch(`${API_BASE}/api/feature-nodes/${id}`, {
+    cache: "no-store",
+  });
+  return handle<FeatureNode>(res);
+}
+
+/**Trigger LLM extraction of a Feature Node tree from an approved PRD.
+
+Returns a thread_id used to approve or reject the proposed tree via
+/approve or /reject endpoints. The workflow pauses at a LangGraph
+interrupt() for human-in-the-loop approval (VAL-BLUEPRINT-011).*/
+export async function extractFeatureNodes(
+  input: ExtractRequest,
+): Promise<ExtractResponse> {
+  const res = await fetch(`${API_BASE}/api/feature-nodes/extract`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return handle<ExtractResponse>(res);
+}
+
+/**Approve a proposed Feature Node tree (commits nodes to Postgres with
+status='approved', approved_by, approved_at). VAL-BLUEPRINT-005/016.*/
+export async function approveFeatureNodes(
+  input: ApprovalRequest,
+): Promise<ApprovalResponse> {
+  const res = await fetch(`${API_BASE}/api/feature-nodes/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return handle<ApprovalResponse>(res);
+}
+
+/**Reject a proposed Feature Node tree. Allows re-generation via /extract
+without overwriting rejected nodes. VAL-BLUEPRINT-004/006.*/
+export async function rejectFeatureNodes(
+  input: ApprovalRequest,
+): Promise<ApprovalResponse> {
+  const res = await fetch(`${API_BASE}/api/feature-nodes/reject`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return handle<ApprovalResponse>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Audit Events (read-only)
+// ---------------------------------------------------------------------------
+
+/**List audit events, optionally filtered by entity_type / entity_id.*/
+export async function listAuditEvents(params: {
+  entityType?: string;
+  entityId?: string;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<AuditEvent[]> {
+  const url = new URL(`${API_BASE}/api/audit`);
+  if (params.entityType) url.searchParams.set("entity_type", params.entityType);
+  if (params.entityId) url.searchParams.set("entity_id", params.entityId);
+  if (params.limit) url.searchParams.set("limit", String(params.limit));
+  if (params.offset) url.searchParams.set("offset", String(params.offset));
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<AuditEvent[]>(res);
 }
