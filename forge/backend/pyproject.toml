@@ -30,6 +30,7 @@ dependencies = [
     # RAG / extraction
     "llama-index>=0.11",
     "llama-index-llms-ollama>=0.3",
+    "llama-index-llms-litellm>=0.3",
     "llama-index-embeddings-ollama>=0.3",
     # Codebase indexing.
     # NOTE: `tree-sitter-languages` (mission-named) is unmaintained and pins
@@ -75,6 +76,9 @@ select = ["E", "F", "I", "W", "UP", "B"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "live_llm: tests that call the real Ollama LLM (slow, ~60-90s per call)",
+]
 
 [tool.bandit]
 exclude_dirs = ["tests", ".venv"]

@@ -16,9 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forge.models.audit import AuditEvent
 
 ENTITY_REQUIREMENT = "requirement"
+ENTITY_FEATURE_NODE = "feature_node"
 ACTION_CREATED = "created"
 ACTION_UPDATED = "updated"
 ACTION_ARCHIVED = "archived"
+ACTION_APPROVED = "approved"
+ACTION_REJECTED = "rejected"
+ACTION_EXTRACTED = "extracted"
 
 
 async def log_event(

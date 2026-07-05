@@ -51,7 +51,10 @@ class Settings(BaseSettings):
     temporal_namespace: str = Field(default="default")
 
     # --- Langfuse (existing shared service) ---
-    langfuse_host: str = Field(default="http://localhost:3000")
+    # NOTE: use 127.0.0.1 (IPv4) — an orphaned Python SimpleHTTPServer on
+    # IPv6 ::1:3000 intercepts `localhost` on this host. The SSH tunnel
+    # forwarding to the Langfuse container is on IPv4.
+    langfuse_host: str = Field(default="http://127.0.0.1:3000")
     langfuse_public_key: str = Field(default="pk-lf-lorax-demo")
     langfuse_secret_key: str = Field(default="sk-lf-lorax-demo")
 
