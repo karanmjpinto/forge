@@ -791,6 +791,7 @@ dependencies = [
     { name = "litellm" },
     { name = "llama-index" },
     { name = "llama-index-embeddings-ollama" },
+    { name = "llama-index-llms-litellm" },
     { name = "llama-index-llms-ollama" },
     { name = "openhands-sdk" },
     { name = "openhands-tools" },
@@ -829,6 +830,7 @@ requires-dist = [
     { name = "litellm", specifier = ">=1.40" },
     { name = "llama-index", specifier = ">=0.11" },
     { name = "llama-index-embeddings-ollama", specifier = ">=0.3" },
+    { name = "llama-index-llms-litellm", specifier = ">=0.3" },
     { name = "llama-index-llms-ollama", specifier = ">=0.3" },
     { name = "openhands-sdk", specifier = "==1.31.0" },
     { name = "openhands-tools", specifier = "==1.31.0" },
@@ -1736,6 +1738,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/4e/d0/671b23ccff255c9bce132a84ffd5a6f4541ceefdeab9c1786b08c9722f2e/llama_index_instrumentation-0.5.0.tar.gz", hash = "sha256:eeb724648b25d149de882a5ac9e21c5acb1ce780da214bda2b075341af29ad8e", size = 43831, upload-time = "2026-03-12T20:17:06.742Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c3/45/6dcaccef44e541ffa138e4b45e33e0d40ab2a7d845338483954fcf77bc75/llama_index_instrumentation-0.5.0-py3-none-any.whl", hash = "sha256:aaab83cddd9dd434278891012d8995f47a3bc7ed1736a371db90965348c56a21", size = 16444, upload-time = "2026-03-12T20:17:05.957Z" },
+]
+
+[[package]]
+name = "llama-index-llms-litellm"
+version = "0.7.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "litellm" },
+    { name = "llama-index-core" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2d/bf/a49cd74804b3d440efee457d42ade1b97468a71edb46a091f98f82f7a848/llama_index_llms_litellm-0.7.1.tar.gz", hash = "sha256:1e014d9fb85b1fc4d3d5abcdc8c2639b41f68b8269b92d1d0fcbc34e662781eb", size = 10927, upload-time = "2026-03-20T18:03:15.852Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ff/72/20f8d8acfd8ccee519b75f3394c1762eac7986dd5a6d9cabacb403933978/llama_index_llms_litellm-0.7.1-py3-none-any.whl", hash = "sha256:abb577d1ad8ac8e3acef0681dfe5b775a0e692bbccf7ee78333a0f5fccae6609", size = 11150, upload-time = "2026-03-20T18:03:15.104Z" },
 ]
 
 [[package]]

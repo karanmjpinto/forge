@@ -17,12 +17,15 @@ from forge.models.audit import AuditEvent
 
 ENTITY_REQUIREMENT = "requirement"
 ENTITY_FEATURE_NODE = "feature_node"
+ENTITY_TASK_TRACKING = "task_tracking"
 ACTION_CREATED = "created"
 ACTION_UPDATED = "updated"
 ACTION_ARCHIVED = "archived"
 ACTION_APPROVED = "approved"
 ACTION_REJECTED = "rejected"
 ACTION_EXTRACTED = "extracted"
+ACTION_SYNCED = "synced"
+ACTION_SYNC_FAILED = "sync_failed"
 
 
 async def log_event(

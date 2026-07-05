@@ -74,4 +74,5 @@ class ApprovalResponse(BaseModel):
     thread_id: str
     committed_node_ids: list[UUID] | None = None
     rejected_node_ids: list[UUID] | None = None
+    sync_results: list[dict[str, str | bool]] | None = None
     error: str | None = None

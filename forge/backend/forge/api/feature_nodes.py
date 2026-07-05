@@ -38,6 +38,7 @@ from forge.audit import (
     log_event,
 )
 from forge.db import get_session
+from forge.huly import sync_feature_node
 from forge.models.feature_node import FeatureNode
 from forge.models.requirement import Requirement
 
@@ -281,6 +282,17 @@ async def approve_feature_nodes(
             metadata={"thread_id": payload.thread_id, "requirement_id": str(requirement_id)},
         )
 
+    # One-way mirror sync: push approved nodes to Huly (if enabled) or the
+    # fallback task_tracking table (VAL-BLUEPRINT-008, VAL-BLUEPRINT-019,
+    # VAL-CROSS-028). Sync failures are logged but do NOT block approval
+    # or roll back the transaction (VAL-BLUEPRINT-018).
+    sync_results: list[dict[str, str | bool]] = []
+    for node_id in committed_ids:
+        node = await session.get(FeatureNode, node_id)
+        if node is not None:
+            sync_res = await sync_feature_node(session, node, actor=payload.approver)
+            sync_results.append(sync_res)
+
     await session.commit()
 
     # Clean up the workflow store.
@@ -290,6 +302,7 @@ async def approve_feature_nodes(
         status="approved",
         thread_id=payload.thread_id,
         committed_node_ids=committed_ids,
+        sync_results=sync_results,
     )
 
 
