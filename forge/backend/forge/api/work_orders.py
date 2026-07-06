@@ -1,7 +1,289 @@
-"""Work Order routes. Implemented in M3 (Work Order Generator)."""
+"""Work Order API — CRUD, generation, status transitions, filtering (M3).
+
+Endpoints:
+- POST   /api/work-orders/generate          — generate a Work Order from an approved Feature Node
+- GET    /api/work-orders                    — list Work Orders (filter by feature_node_id, status)
+- GET    /api/work-orders/{id}               — retrieve a single Work Order
+- PATCH  /api/work-orders/{id}/status        — transition Work Order status (validated)
+
+Work Order generation (VAL-WORKORDER-003/004/013/014/015/017):
+- Reads an approved Feature Node + codebase index.
+- Uses pgvector semantic search to identify top-3 relevant files
+  (VAL-WORKORDER-004). For greenfield (no index), files_to_touch is empty
+  (VAL-WORKORDER-017).
+- LLM calls route through LiteLLM to Ollama (VAL-WORKORDER-014) and are
+  traced in Langfuse (VAL-WORKORDER-013).
+- Creates an audit event for Work Order creation (VAL-WORKORDER-015).
+- Generation only from approved Feature Nodes (VAL-CROSS-004).
+
+Status transitions (VAL-WORKORDER-021): pending → approved → assigned →
+in_progress → review → done (or → failed). Invalid transitions return 422.
+
+Each Work Order links to its parent Feature Node and transitively to the
+parent Requirement/PRD (VAL-WORKORDER-007).
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from forge.agents.workorder_generator import generate_work_order
+from forge.audit import (
+    ACTION_CREATED,
+    ENTITY_WORK_ORDER,
+    log_event,
+)
+from forge.db import get_session
+from forge.models.feature_node import FeatureNode
+from forge.models.requirement import Requirement
+from forge.models.work_order import WorkOrder
+
+from .work_order_schemas import (
+    VALID_TRANSITIONS,
+    VALID_WORK_ORDER_STATUSES,
+    GenerateRequest,
+    GenerateResponse,
+    StatusUpdateRequest,
+    WorkOrderListItem,
+    WorkOrderOut,
+)
 
 router = APIRouter(prefix="/api/work-orders", tags=["work-orders"])
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _get_feature_node_or_404(
+    session: AsyncSession, node_id: UUID
+) -> FeatureNode:
+    node = await session.get(FeatureNode, node_id)
+    if node is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"feature_node {node_id} not found",
+        )
+    return node
+
+
+async def _get_work_order_or_404(
+    session: AsyncSession, wo_id: UUID
+) -> WorkOrder:
+    wo = await session.get(WorkOrder, wo_id)
+    if wo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"work_order {wo_id} not found",
+        )
+    return wo
+
+
+# ---------------------------------------------------------------------------
+# POST /api/work-orders/generate
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/generate",
+    response_model=GenerateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate a Work Order from an approved Feature Node",
+)
+async def generate_work_order_endpoint(
+    payload: GenerateRequest,
+    session: AsyncSession = Depends(get_session),
+) -> GenerateResponse:
+    """Generate a Work Order from an approved Feature Node.
+
+    The Feature Node must have ``status='approved'`` (VAL-CROSS-004).
+    Generation uses pgvector semantic search to identify the top-3 relevant
+    files (VAL-WORKORDER-004) and LLM (via LiteLLM + Ollama) to synthesize
+    the implementation plan and acceptance criteria (VAL-WORKORDER-003).
+
+    LLM calls are traced in Langfuse (VAL-WORKORDER-013, VAL-WORKORDER-014).
+    An audit event is created for the Work Order (VAL-WORKORDER-015).
+
+    For greenfield projects (no indexed codebase), ``files_to_touch`` is
+    empty and the plan is still generated (VAL-WORKORDER-017).
+    """
+    node = await _get_feature_node_or_404(session, payload.feature_node_id)
+
+    # VAL-CROSS-004: only approved Feature Nodes can generate Work Orders.
+    if node.status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Feature Node {payload.feature_node_id} has status "
+                f"'{node.status}', but Work Order generation requires "
+                "status='approved'."
+            ),
+        )
+
+    # Fetch the parent Requirement (PRD) for additional context.
+    req = await session.get(Requirement, node.requirement_id)
+    requirement_title = req.title if req else None
+    requirement_content = req.content if req else None
+
+    # Generate the Work Order.
+    result = await generate_work_order(
+        session,
+        node,
+        requirement_title=requirement_title,
+        requirement_content=requirement_content,
+        repo_path=payload.repo_path,
+        actor=payload.actor,
+    )
+
+    # Persist the Work Order.
+    wo = WorkOrder(
+        feature_node_id=node.id,
+        title=result["title"],
+        implementation_plan=result["implementation_plan"],
+        acceptance_criteria=result["acceptance_criteria"],
+        files_to_touch=result["files_to_touch"],
+        status="pending",
+    )
+    session.add(wo)
+    await session.flush()
+
+    # Audit event for creation (VAL-WORKORDER-015).
+    await log_event(
+        session,
+        entity_type=ENTITY_WORK_ORDER,
+        entity_id=wo.id,
+        action=ACTION_CREATED,
+        actor=payload.actor,
+        metadata={
+            "feature_node_id": str(node.id),
+            "requirement_id": str(node.requirement_id),
+            "title": wo.title,
+            "files_to_touch": wo.files_to_touch or [],
+            "generation_meta": result["generation_meta"],
+        },
+    )
+    await session.commit()
+    await session.refresh(wo)
+
+    return GenerateResponse(
+        work_order=WorkOrderOut.model_validate(wo),
+        generation_meta=result["generation_meta"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/work-orders  (list, filterable)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "",
+    response_model=list[WorkOrderListItem],
+    summary="List Work Orders (filterable by feature_node_id and status)",
+)
+async def list_work_orders(
+    feature_node_id: UUID | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    session: AsyncSession = Depends(get_session),
+) -> list[WorkOrder]:
+    """List all Work Orders, optionally filtered by ``feature_node_id``
+    (VAL-WORKORDER-005) or ``status`` (VAL-WORKORDER-022)."""
+    stmt = select(WorkOrder).order_by(WorkOrder.created_at.desc())
+    if feature_node_id is not None:
+        stmt = stmt.where(WorkOrder.feature_node_id == feature_node_id)
+    if status_filter is not None:
+        stmt = stmt.where(WorkOrder.status == status_filter)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# GET /api/work-orders/{id}
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/{wo_id}",
+    response_model=WorkOrderOut,
+    summary="Retrieve a single Work Order with full details",
+)
+async def get_work_order(
+    wo_id: UUID,
+    session: AsyncSession = Depends(get_session),
+) -> WorkOrder:
+    """Return the full Work Order detail including ``implementation_plan``,
+    ``files_to_touch``, ``acceptance_criteria``, ``feature_node_id``, and
+    ``status`` (VAL-WORKORDER-006)."""
+    return await _get_work_order_or_404(session, wo_id)
+
+
+# ---------------------------------------------------------------------------
+# PATCH /api/work-orders/{id}/status
+# ---------------------------------------------------------------------------
+
+
+@router.patch(
+    "/{wo_id}/status",
+    response_model=WorkOrderOut,
+    summary="Transition a Work Order's status (validated state machine)",
+)
+async def update_work_order_status(
+    wo_id: UUID,
+    payload: StatusUpdateRequest,
+    session: AsyncSession = Depends(get_session),
+) -> WorkOrder:
+    """Transition a Work Order's status.
+
+    Valid transitions (VAL-WORKORDER-021):
+        pending → approved → assigned → in_progress → review → done
+        Any non-terminal → failed
+
+    Invalid transitions (e.g. pending → done) return 422.
+    """
+    wo = await _get_work_order_or_404(session, wo_id)
+
+    new_status = payload.status
+    if new_status not in VALID_WORK_ORDER_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"status must be one of {sorted(VALID_WORK_ORDER_STATUSES)}, "
+                f"got '{new_status}'"
+            ),
+        )
+
+    old_status = wo.status
+    allowed = VALID_TRANSITIONS.get(old_status, frozenset())
+    if new_status not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Invalid status transition: '{old_status}' → '{new_status}'. "
+                f"Valid transitions from '{old_status}': {sorted(allowed) or 'none (terminal)'}"
+            ),
+        )
+
+    wo.status = new_status
+    await session.flush()
+
+    # Audit event for the status transition.
+    await log_event(
+        session,
+        entity_type=ENTITY_WORK_ORDER,
+        entity_id=wo.id,
+        action="status_changed",
+        actor=payload.actor,
+        metadata={
+            "old_status": old_status,
+            "new_status": new_status,
+            "feature_node_id": str(wo.feature_node_id),
+        },
+    )
+    await session.commit()
+    await session.refresh(wo)
+    return wo
