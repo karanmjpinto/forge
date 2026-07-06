@@ -16,6 +16,8 @@ import type {
   RequirementCreateInput,
   RequirementListItem,
   RequirementUpdateInput,
+  WorkOrder,
+  WorkOrderListItem,
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:3100";
@@ -167,6 +169,32 @@ export async function rejectFeatureNodes(
     body: JSON.stringify(input),
   });
   return handle<ApprovalResponse>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Work Orders (Work Order Generator — M3)
+// ---------------------------------------------------------------------------
+
+/**List Work Orders, optionally filtered by feature_node_id or status
+ * (VAL-WORKORDER-005, VAL-WORKORDER-022).*/
+export async function listWorkOrders(params: {
+  featureNodeId?: string;
+  status?: string;
+} = {}): Promise<WorkOrderListItem[]> {
+  const url = new URL(`${API_BASE}/api/work-orders`);
+  if (params.featureNodeId)
+    url.searchParams.set("feature_node_id", params.featureNodeId);
+  if (params.status) url.searchParams.set("status", params.status);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<WorkOrderListItem[]>(res);
+}
+
+/**Retrieve a single Work Order with full details (VAL-WORKORDER-006).*/
+export async function getWorkOrder(id: string): Promise<WorkOrder> {
+  const res = await fetch(`${API_BASE}/api/work-orders/${id}`, {
+    cache: "no-store",
+  });
+  return handle<WorkOrder>(res);
 }
 
 // ---------------------------------------------------------------------------

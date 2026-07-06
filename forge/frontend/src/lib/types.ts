@@ -122,6 +122,39 @@ export interface ApprovalResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Work Orders (Work Order Generator — M3)
+// ---------------------------------------------------------------------------
+
+export type WorkOrderStatus =
+  | "pending"
+  | "approved"
+  | "assigned"
+  | "in_progress"
+  | "review"
+  | "done"
+  | "failed";
+
+export interface WorkOrder {
+  id: string;
+  feature_node_id: string;
+  title: string;
+  implementation_plan: string;
+  acceptance_criteria: string[] | null;
+  files_to_touch: string[] | null;
+  status: WorkOrderStatus;
+  assigned_agent_run_id: string | null;
+  created_at: string;
+}
+
+export interface WorkOrderListItem {
+  id: string;
+  feature_node_id: string;
+  title: string;
+  status: WorkOrderStatus;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------
 // Audit Events (read-only query surface)
 // ---------------------------------------------------------------------------
 
