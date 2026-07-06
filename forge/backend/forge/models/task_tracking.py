@@ -35,6 +35,10 @@ class TaskTracking(Base):
     title: Mapped[str] = mapped_column(Text, nullable=False)
     # epic | task — what this maps to in Huly
     huly_equivalent_field: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Huly-side ID (epic/task ID) when Huly is enabled; null in pure fallback.
+    huly_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # For work_order entries: the Huly epic ID this task is linked to.
+    parent_huly_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="todo")
     assignee: Mapped[str | None] = mapped_column(Text, nullable=True)
     comments: Mapped[list | None] = mapped_column(JSONB, nullable=True)

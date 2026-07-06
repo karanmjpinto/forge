@@ -54,6 +54,11 @@ class GenerateResponse(BaseModel):
         default_factory=dict,
         description="Model, usage, latency, langfuse_trace_id, file_search info",
     )
+    sync_result: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Huly mirror sync result (target, synced, huly_id, error). "
+        "Empty if sync was not attempted.",
+    )
 
 
 class WorkOrderOut(BaseModel):

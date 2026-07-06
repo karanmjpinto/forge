@@ -9,6 +9,7 @@ Endpoints:
 - GET /api/task-tracking           — list entries (filter by entity_type, status)
 - GET /api/task-tracking/{id}      — retrieve a single entry
 - GET /api/task-tracking/by-entity — look up by (entity_type, entity_id)
+- GET /api/task-tracking/counts    — entity count comparison (VAL-CROSS-031)
 
 All endpoints are read-only — the task_tracking table is written to by the
 mirror sync logic only, never by direct API mutation.
@@ -20,11 +21,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forge.db import get_session
+from forge.models.feature_node import FeatureNode
 from forge.models.task_tracking import TaskTracking
+from forge.models.work_order import WorkOrder
 
 router = APIRouter(prefix="/api/task-tracking", tags=["task-tracking"])
 
@@ -39,11 +42,30 @@ class TaskTrackingOut(BaseModel):
     entity_id: UUID
     title: str
     huly_equivalent_field: str | None = None
+    huly_id: str | None = None
+    parent_huly_id: str | None = None
     status: str
     assignee: str | None = None
     comments: list | None = None
     created_at: object
     updated_at: object
+
+
+class EntityCounts(BaseModel):
+    """Entity count comparison between Forge Postgres and the mirror.
+
+    Used for VAL-CROSS-031: Forge Postgres is canonical — entity counts
+    match between stores. The mirror is either Huly (when enabled) or the
+    task_tracking fallback table.
+    """
+
+    forge_approved_feature_nodes: int
+    forge_work_orders: int
+    mirror_epics: int
+    mirror_tasks: int
+    epics_match: bool
+    tasks_match: bool
+    mirror_target: str
 
 
 @router.get(
@@ -87,6 +109,63 @@ async def get_by_entity(
             detail=f"no task_tracking entry for {entity_type}/{entity_id}",
         )
     return row
+
+
+@router.get(
+    "/counts",
+    response_model=EntityCounts,
+    summary="Compare entity counts between Forge Postgres and the mirror (VAL-CROSS-031)",
+)
+async def get_entity_counts(
+    session: AsyncSession = Depends(get_session),
+) -> EntityCounts:
+    """Compare entity counts between Forge Postgres (canonical) and the
+    task-tracking mirror (Huly or fallback).
+
+    VAL-CROSS-031: Forge Postgres is canonical — entity counts match
+    between stores. The count of approved Feature Nodes in Forge Postgres
+    equals the count of epics in the mirror, and the count of Work Orders
+    equals the count of tasks in the mirror.
+    """
+    from forge.config import settings
+
+    # Forge Postgres counts (canonical source of truth).
+    approved_fn_count = await session.scalar(
+        select(func.count()).select_from(FeatureNode).where(
+            FeatureNode.status == "approved"
+        )
+    )
+    wo_count = await session.scalar(
+        select(func.count()).select_from(WorkOrder)
+    )
+
+    # Mirror counts (task_tracking serves as both fallback and Huly ID
+    # mapping, so it always reflects the mirror state).
+    epic_count = await session.scalar(
+        select(func.count()).select_from(TaskTracking).where(
+            TaskTracking.entity_type == "feature_node"
+        )
+    )
+    task_count = await session.scalar(
+        select(func.count()).select_from(TaskTracking).where(
+            TaskTracking.entity_type == "work_order"
+        )
+    )
+
+    approved_fn_count = int(approved_fn_count or 0)
+    wo_count = int(wo_count or 0)
+    epic_count = int(epic_count or 0)
+    task_count = int(task_count or 0)
+
+    return EntityCounts(
+        forge_approved_feature_nodes=approved_fn_count,
+        forge_work_orders=wo_count,
+        mirror_epics=epic_count,
+        mirror_tasks=task_count,
+        epics_match=approved_fn_count == epic_count,
+        tasks_match=wo_count == task_count,
+        mirror_target="huly" if settings.huly_enabled else "fallback",
+    )
 
 
 @router.get(

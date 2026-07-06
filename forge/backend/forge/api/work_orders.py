@@ -38,6 +38,7 @@ from forge.audit import (
     log_event,
 )
 from forge.db import get_session
+from forge.huly import sync_work_order
 from forge.models.feature_node import FeatureNode
 from forge.models.requirement import Requirement
 from forge.models.work_order import WorkOrder
@@ -167,12 +168,22 @@ async def generate_work_order_endpoint(
             "generation_meta": result["generation_meta"],
         },
     )
+
+    # One-way mirror sync: push the Work Order to Huly as a task (linked
+    # to the parent Feature Node's epic) or the fallback task_tracking
+    # table (VAL-WORKORDER-008, VAL-CROSS-029, VAL-CROSS-032).
+    # CRITICAL: sync failure does NOT block Work Order creation or roll
+    # back the transaction (VAL-WORKORDER-018). The sync_work_order
+    # function never raises — failures are logged as audit events.
+    sync_result = await sync_work_order(session, wo, actor=payload.actor)
+
     await session.commit()
     await session.refresh(wo)
 
     return GenerateResponse(
         work_order=WorkOrderOut.model_validate(wo),
         generation_meta=result["generation_meta"],
+        sync_result=sync_result,
     )
 
 

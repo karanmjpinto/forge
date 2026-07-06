@@ -150,6 +150,8 @@ CREATE TABLE IF NOT EXISTS task_tracking (
     entity_id UUID NOT NULL,
     title TEXT NOT NULL,
     huly_equivalent_field TEXT,    -- epic | task (what this maps to in Huly)
+    huly_id TEXT,                  -- Huly-side ID (epic/task) when Huly is enabled
+    parent_huly_id TEXT,           -- Huly epic ID this task is linked to (work orders only)
     status TEXT NOT NULL DEFAULT 'todo',  -- todo, in_progress, review, done
     assignee TEXT,
     comments JSONB DEFAULT '[]'::jsonb,
