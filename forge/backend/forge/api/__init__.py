@@ -14,6 +14,7 @@ from forge.config import settings
 from .agent_runs import router as agent_runs_router
 from .audit import router as audit_router
 from .feature_nodes import router as feature_nodes_router
+from .indexing import router as indexing_router
 from .requirements import router as requirements_router
 from .task_tracking import router as task_tracking_router
 from .validation import router as validation_router
@@ -47,3 +48,4 @@ app.include_router(agent_runs_router)
 app.include_router(validation_router)
 app.include_router(audit_router)
 app.include_router(task_tracking_router)
+app.include_router(indexing_router)

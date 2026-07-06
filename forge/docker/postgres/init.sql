@@ -132,6 +132,11 @@ CREATE INDEX IF NOT EXISTS code_chunks_embedding_hnsw_idx
 CREATE INDEX IF NOT EXISTS code_chunks_file_path_idx ON code_chunks (file_path);
 CREATE INDEX IF NOT EXISTS code_chunks_symbol_type_idx ON code_chunks (symbol_type);
 CREATE INDEX IF NOT EXISTS code_chunks_repo_path_idx ON code_chunks (repo_path);
+-- Idempotency: a unique chunk is identified by its location within a repo.
+-- Re-indexing the same file upserts on this key so duplicates never
+-- accumulate (VAL-WORKORDER-010).
+CREATE UNIQUE INDEX IF NOT EXISTS code_chunks_idempotency_idx
+    ON code_chunks (repo_path, file_path, symbol_name, start_line);
 
 -- ---------------------------------------------------------------------------
 -- Huly fallback: lightweight task tracking
