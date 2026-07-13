@@ -49,6 +49,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, TypedDict
 from uuid import UUID
 
@@ -72,6 +73,55 @@ ENTITY_AGENT_RUN = "agent_run"
 
 # Maximum reviewer retries before declaring failure (VAL-EXEC-009).
 MAX_REVIEWER_RETRIES = 3
+
+# ---------------------------------------------------------------------------
+# Token cost model
+# ---------------------------------------------------------------------------
+# Nominal per-token cost rates (USD) for local Ollama models. Ollama runs
+# locally at no marginal API cost, but a deterministic synthetic cost is
+# recorded for audit/benchmark purposes so that ``agent_runs.cost`` is
+# non-null on success (VAL-CROSS-005, VAL-EXEC-013) and the sum of token
+# costs recorded in audit-event metadata matches ``agent_runs.cost``
+# (VAL-EXEC-015). The rates are nominal — the key invariant is that the
+# same ``compute_token_cost`` function is applied to the same
+# ``token_usage`` dicts that are persisted in audit events.
+PROMPT_TOKEN_COST = Decimal("0.000001")  # $0.001 per 1K prompt tokens
+COMPLETION_TOKEN_COST = Decimal("0.000002")  # $0.002 per 1K completion tokens
+
+
+def compute_token_cost(usage: dict[str, Any] | None) -> Decimal:
+    """Compute the USD cost of a single LLM call from its token-usage dict.
+
+    The ``token_usage`` dict (produced by :func:`traced_completion` and
+    stored on :class:`WorkerResult` / review results) has keys
+    ``prompt_tokens``, ``completion_tokens`` and ``total_tokens``.
+    """
+    if not usage:
+        return Decimal("0")
+    prompt = int(usage.get("prompt_tokens", 0) or 0)
+    completion = int(usage.get("completion_tokens", 0) or 0)
+    return Decimal(prompt) * PROMPT_TOKEN_COST + Decimal(completion) * COMPLETION_TOKEN_COST
+
+
+def accumulate_run_cost(
+    worker_results: list[dict[str, Any]],
+    review_result: dict[str, Any] | None,
+    orchestrator_usage: dict[str, Any] | None = None,
+) -> Decimal:
+    """Accumulate the total token cost across all agent LLM calls.
+
+    Sums costs from the orchestrator call, every worker result, and the
+    reviewer result (VAL-EXEC-015: token costs in audit-event metadata
+    must sum to ``agent_runs.cost``).
+    """
+    total = Decimal("0")
+    if orchestrator_usage:
+        total += compute_token_cost(orchestrator_usage)
+    for wr in worker_results:
+        total += compute_token_cost(wr.get("token_usage", {}))
+    if review_result:
+        total += compute_token_cost(review_result.get("token_usage", {}))
+    return total
 
 
 @dataclass
@@ -114,6 +164,7 @@ class ExecutionState(TypedDict, total=False):
 
     # Orchestrator output (populated by the orchestrator node)
     sub_tasks: list[dict[str, Any]]
+    orchestrator_token_usage: dict[str, Any]
 
     # Worker outputs
     worker_results: list[dict[str, Any]]
@@ -482,6 +533,7 @@ async def orchestrator_node(
     new_state = {
         **state,
         "sub_tasks": sub_tasks,
+        "orchestrator_token_usage": result.get("usage", {}),
     }
 
     logger.info(
@@ -732,7 +784,16 @@ async def produce_diff_node(
     The diff is stored in agent_runs.diff and an audit event is logged.
     """
     worker_results = state.get("worker_results", [])
+    review_result = state.get("review_result")
+    orchestrator_usage = state.get("orchestrator_token_usage", {})
     diff = merge_worker_diffs(worker_results)
+
+    # Accumulate token cost across all agent LLM calls (orchestrator +
+    # workers + reviewer) so agent_runs.cost is populated even on
+    # failure — tokens were still consumed (VAL-EXEC-015, VAL-CROSS-005).
+    total_cost = accumulate_run_cost(
+        worker_results, review_result, orchestrator_usage
+    )
 
     # Check for empty/trivial diff
     if _is_trivial_diff(diff):
@@ -743,6 +804,7 @@ async def produce_diff_node(
         agent_run.status = "failed"
         agent_run.completed_at = datetime.now(UTC)
         agent_run.diff = ""
+        agent_run.cost = total_cost
 
         await log_event(
             session,
@@ -755,6 +817,7 @@ async def produce_diff_node(
                 "reason": "no_meaningful_changes",
                 "worker_count": len(worker_results),
                 "diff_length": len(diff),
+                "cost": str(total_cost),
             },
         )
         await session.flush()
@@ -763,11 +826,14 @@ async def produce_diff_node(
             **state,
             "diff": "",
             "status": "failed",
+            "cost": float(total_cost),
             "error": "No meaningful changes produced (empty or trivial diff)",
         }
 
-    # Store the diff
+    # Store the diff and the accumulated token cost (VAL-CROSS-005:
+    # non-null cost on success; VAL-EXEC-015: token costs sum to cost).
     agent_run.diff = diff
+    agent_run.cost = total_cost
 
     # Log audit event for diff production
     await log_event(
@@ -783,20 +849,23 @@ async def produce_diff_node(
             "files_modified": list({
                 f for wr in worker_results for f in wr.get("files_modified", [])
             }),
+            "cost": str(total_cost),
         },
     )
     await session.flush()
 
     logger.info(
-        "Diff produced for agent_run %s: %d chars",
+        "Diff produced for agent_run %s: %d chars (cost=%s)",
         state.get("agent_run_id"),
         len(diff),
+        total_cost,
     )
 
     return {
         **state,
         "diff": diff,
         "status": "success",
+        "cost": float(total_cost),
     }
 
 
@@ -837,6 +906,7 @@ async def run_execution_graph(
         "error": None,
         "cost": 0.0,
         "duration_seconds": 0,
+        "orchestrator_token_usage": {},
     }
 
     # Add acceptance criteria to state for reviewer
@@ -859,6 +929,7 @@ async def run_execution_graph(
             "orchestrator_model": settings.model_orchestrator,
             "worker_model": settings.model_worker,
             "reviewer_model": settings.model_reviewer,
+            "token_usage": state.get("orchestrator_token_usage", {}),
         },
     )
     await session.flush()
@@ -980,6 +1051,14 @@ async def run_execution_graph(
         agent_run.status = "failed"
         agent_run.completed_at = datetime.now(UTC)
         agent_run.diff = ""
+        # Populate cost even on failure — tokens were consumed across
+        # the orchestrator + worker retry attempts + reviewer attempts
+        # (VAL-EXEC-015, VAL-CROSS-005).
+        agent_run.cost = accumulate_run_cost(
+            state.get("worker_results", []),
+            review_result,
+            state.get("orchestrator_token_usage", {}),
+        )
 
         await log_event(
             session,
@@ -992,6 +1071,7 @@ async def run_execution_graph(
                 "reason": "reviewer_rejected_after_max_retries",
                 "retry_count": MAX_REVIEWER_RETRIES,
                 "critique": review_result.get("critique", "")[:500],
+                "cost": str(agent_run.cost),
             },
         )
         await session.flush()
@@ -1028,6 +1108,7 @@ async def run_execution_graph(
                 "reviewer_model": agent_run.reviewer_model,
                 "sub_task_count": len(state.get("sub_tasks", [])),
                 "worker_count": len(state.get("worker_results", [])),
+                "cost": str(agent_run.cost) if agent_run.cost is not None else None,
             },
         )
     else:
@@ -1043,6 +1124,7 @@ async def run_execution_graph(
                 "work_order_id": str(work_order.id),
                 "reason": state.get("error", "unknown"),
                 "duration_seconds": duration,
+                "cost": str(agent_run.cost) if agent_run.cost is not None else None,
             },
         )
 
@@ -1225,6 +1307,7 @@ async def execute_work_order(
         "retry_count": 0,
         "diff": "",
         "error": None,
+        "orchestrator_token_usage": {},
     }
 
     # Run the gitleaks pre-flight node directly.

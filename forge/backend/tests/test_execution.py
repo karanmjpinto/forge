@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -39,7 +40,9 @@ from forge.agents.execution import (
     ExecutionState,
     _is_trivial_diff,
     _parse_sub_tasks,
+    accumulate_run_cost,
     build_execution_graph,
+    compute_token_cost,
     merge_worker_diffs,
     orchestrator_node,
     reviewer_node,
@@ -1200,3 +1203,447 @@ class TestLiveLLM:
         assert result["content"]
         assert "deepseek-r1" in result["model"]
         assert result["usage"].get("total_tokens", 0) > 0
+
+
+# ---------------------------------------------------------------------------
+# Cost accumulation tests (VAL-CROSS-005, VAL-EXEC-013, VAL-EXEC-015)
+# ---------------------------------------------------------------------------
+
+
+class TestComputeTokenCost:
+    """Unit tests for the per-call token cost calculation."""
+
+    def test_zero_usage_returns_zero(self):
+        from decimal import Decimal
+
+        assert compute_token_cost({}) == Decimal("0")
+        assert compute_token_cost(None) == Decimal("0")
+
+    def test_prompt_only_cost(self):
+        from decimal import Decimal
+
+        cost = compute_token_cost({"prompt_tokens": 1000, "completion_tokens": 0})
+        # 1000 * 0.000001 = 0.001
+        assert cost == Decimal("0.001")
+
+    def test_completion_only_cost(self):
+        from decimal import Decimal
+
+        cost = compute_token_cost({"prompt_tokens": 0, "completion_tokens": 1000})
+        # 1000 * 0.000002 = 0.002
+        assert cost == Decimal("0.002")
+
+    def test_mixed_prompt_completion_cost(self):
+        from decimal import Decimal
+
+        cost = compute_token_cost(
+            {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150}
+        )
+        # 100 * 0.000001 + 50 * 0.000002 = 0.0001 + 0.0001 = 0.0002
+        assert cost == Decimal("0.0002")
+
+    def test_missing_tokens_treated_as_zero(self):
+        from decimal import Decimal
+
+        cost = compute_token_cost({"prompt_tokens": 100})
+        assert cost == Decimal("0.0001")
+
+    def test_string_token_values_handled(self):
+        from decimal import Decimal
+
+        cost = compute_token_cost(
+            {"prompt_tokens": "100", "completion_tokens": "50"}
+        )
+        assert cost == Decimal("0.0002")
+
+
+class TestAccumulateRunCost:
+    """Unit tests for accumulating cost across orchestrator + workers + reviewer.
+
+    VAL-EXEC-015: token costs in audit-event metadata must sum to
+    agent_runs.cost.
+    """
+
+    def test_empty_inputs_return_zero(self):
+        from decimal import Decimal
+
+        assert accumulate_run_cost([], None, None) == Decimal("0")
+
+    def test_single_worker_cost(self):
+        from decimal import Decimal
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+        ]
+        cost = accumulate_run_cost(worker_results, None, None)
+        # 100*0.000001 + 50*0.000002 = 0.0002
+        assert cost == Decimal("0.0002")
+
+    def test_multiple_workers_accumulate(self):
+        from decimal import Decimal
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+            {"token_usage": {"prompt_tokens": 200, "completion_tokens": 100}},
+            {"token_usage": {"prompt_tokens": 300, "completion_tokens": 150}},
+        ]
+        cost = accumulate_run_cost(worker_results, None, None)
+        # worker1: 0.0002, worker2: 0.0004, worker3: 0.0006 -> 0.0012
+        assert cost == Decimal("0.0012")
+
+    def test_reviewer_cost_added(self):
+        from decimal import Decimal
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+        ]
+        review_result = {
+            "token_usage": {"prompt_tokens": 80, "completion_tokens": 40},
+        }
+        cost = accumulate_run_cost(worker_results, review_result, None)
+        # worker: 0.0002, reviewer: 80*0.000001 + 40*0.000002 = 0.00008+0.00008=0.00016
+        assert cost == Decimal("0.00036")
+
+    def test_orchestrator_cost_added(self):
+        from decimal import Decimal
+
+        orchestrator_usage = {"prompt_tokens": 500, "completion_tokens": 100}
+        cost = accumulate_run_cost([], None, orchestrator_usage)
+        # 500*0.000001 + 100*0.000002 = 0.0005 + 0.0002 = 0.0007
+        assert cost == Decimal("0.0007")
+
+    def test_full_accumulation_orchestrator_workers_reviewer(self):
+        """VAL-EXEC-015: all three agent roles' token costs sum to total."""
+        from decimal import Decimal
+
+        orchestrator_usage = {"prompt_tokens": 200, "completion_tokens": 50}
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+            {"token_usage": {"prompt_tokens": 150, "completion_tokens": 75}},
+        ]
+        review_result = {
+            "token_usage": {"prompt_tokens": 80, "completion_tokens": 40},
+        }
+        cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
+
+        # orchestrator: 200*0.000001 + 50*0.000002 = 0.0002 + 0.0001 = 0.0003
+        # worker1:      100*0.000001 + 50*0.000002 = 0.0001 + 0.0001 = 0.0002
+        # worker2:      150*0.000001 + 75*0.000002 = 0.00015 + 0.00015 = 0.0003
+        # reviewer:      80*0.000001 + 40*0.000002 = 0.00008 + 0.00008 = 0.00016
+        # total: 0.0003 + 0.0002 + 0.0003 + 0.00016 = 0.00096
+        assert cost == Decimal("0.00096")
+
+    def test_worker_without_token_usage_treated_as_zero(self):
+        from decimal import Decimal
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+            {"diff": "+code"},  # no token_usage key
+        ]
+        cost = accumulate_run_cost(worker_results, None, None)
+        # only the first worker contributes
+        assert cost == Decimal("0.0002")
+
+
+class TestCostAccumulationIntegration:
+    """Integration tests: agent_runs.cost populated after execution.
+
+    VAL-CROSS-005: non-null cost on success.
+    VAL-EXEC-015: token costs sum to agent_runs.cost.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup(self, seeded_work_order, clean_repo):
+        self.wo_id = seeded_work_order["work_order_id"]
+        self.node_id = seeded_work_order["feature_node_id"]
+        self.req_id = seeded_work_order["requirement_id"]
+        self.repo_path = str(clean_repo)
+
+    def _mock_llm_response(self, content: str, model: str = "test-model") -> dict:
+        return {
+            "content": content,
+            "model": f"ollama/{model}",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            "latency_ms": 500,
+            "langfuse_trace_id": "test-trace-id",
+        }
+
+    def test_cost_non_null_on_success(self, client):
+        """VAL-CROSS-005: agent_runs.cost is non-null after successful execution."""
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=["auth.py"],
+                diff=(
+                    "--- /dev/null\n+++ b/auth.py\n@@ -0,0 +1,5 @@\n"
+                    "+def login(username, password):\n"
+                    "+    \"\"\"Login function.\"\"\"\n"
+                    "+    # Authenticate user\n"
+                    "+    return True\n"
+                ),
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                latency_ms=500,
+                langfuse_trace_id="worker-trace-1",
+            )
+
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+            ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_completion_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                else:
+                    return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_completion_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            assert resp.status_code == 201, resp.text
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            # VAL-CROSS-005: cost must be non-null in the ExecuteResponse
+            assert resp.json()["agent_run"]["cost"] is not None
+
+            # Verify via the agent-runs API endpoint
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            assert run_resp.status_code == 200
+            run_data = run_resp.json()
+
+            assert run_data["status"] == "success"
+            assert run_data["cost"] is not None, "agent_runs.cost must be non-null on success"
+            assert float(run_data["cost"]) > 0, "agent_runs.cost must be > 0 on success"
+
+            # Verify directly in the database
+            row = _fetchrow(
+                "SELECT cost FROM agent_runs WHERE id = $1",
+                UUID(agent_run_id),
+            )
+            assert row is not None
+            assert row["cost"] is not None, "agent_runs.cost column must be non-null"
+
+    def test_cost_accumulates_from_multiple_workers_and_reviewer(self, client):
+        """VAL-EXEC-015: cost accumulates from all workers + reviewer + orchestrator.
+
+        Uses two workers with distinct token_usage so we can verify the
+        accumulated cost equals the sum of all three agent roles.
+        """
+        from decimal import Decimal
+
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+            {"id": "subtask_1", "description": "Create test_auth.py", "files": ["test_auth.py"]},
+        ])
+
+        # Two workers with different token usage
+        worker_call = [0]
+
+        def mock_worker_task(*args, **kwargs):
+            worker_call[0] += 1
+            usage = (
+                {"prompt_tokens": 200, "completion_tokens": 100, "total_tokens": 300}
+                if worker_call[0] == 1
+                else {"prompt_tokens": 150, "completion_tokens": 75, "total_tokens": 225}
+            )
+            return WorkerResult(
+                sub_task_id=f"subtask_{worker_call[0] - 1}",
+                description=f"Task {worker_call[0]}",
+                files_modified=[f"file{worker_call[0]}.py"],
+                diff=(
+                    f"--- /dev/null\n+++ b/file{worker_call[0]}.py\n"
+                    f"@@ -0,0 +1,3 @@\n+def f{worker_call[0]}():\n+    return True\n"
+                ),
+                model="ollama/qwen2.5-coder",
+                token_usage=usage,
+                latency_ms=500,
+                langfuse_trace_id=f"worker-trace-{worker_call[0]}",
+            )
+
+        # Reviewer with its own token usage
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+            ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_completion_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    # Orchestrator: prompt=100, completion=50
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                else:
+                    # Reviewer: prompt=100, completion=50
+                    return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_completion_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            assert resp.status_code == 201, resp.text
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            run_data = run_resp.json()
+            assert run_data["status"] == "success"
+            assert run_data["cost"] is not None
+
+            # Compute expected cost:
+            # orchestrator: 100*0.000001 + 50*0.000002 = 0.0002
+            # worker1:      200*0.000001 + 100*0.000002 = 0.0004
+            # worker2:      150*0.000001 + 75*0.000002 = 0.0003
+            # reviewer:     100*0.000001 + 50*0.000002 = 0.0002
+            # total = 0.0011
+            expected = Decimal("0.0011")
+            actual = Decimal(str(run_data["cost"]))
+            assert actual == expected, (
+                f"agent_runs.cost should be {expected} but got {actual}"
+            )
+
+    def test_cost_populated_even_on_empty_diff_failure(self, client):
+        """Cost is populated even when execution fails due to empty diff.
+
+        Tokens were consumed by the orchestrator + worker + reviewer
+        before the empty-diff failure was detected, so cost should
+        still be recorded (VAL-EXEC-015).
+        """
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=[],
+                diff="",  # empty diff -> failure
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                latency_ms=500,
+                langfuse_trace_id="worker-trace-1",
+            )
+
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+            ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_completion_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                else:
+                    return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_completion_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            run_data = run_resp.json()
+            assert run_data["status"] == "failed"
+            # Cost should still be populated (tokens were consumed)
+            assert run_data["cost"] is not None
+            assert float(run_data["cost"]) > 0
+
+    def test_cost_matches_sum_of_audit_event_token_costs(self, client):
+        """VAL-EXEC-015: agent_runs.cost equals the sum of token costs
+        recorded in audit-event metadata."""
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=["auth.py"],
+                diff=(
+                    "--- /dev/null\n+++ b/auth.py\n@@ -0,0 +1,3 @@\n"
+                    "+def login():\n+    return True\n"
+                ),
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                latency_ms=500,
+                langfuse_trace_id="worker-trace-1",
+            )
+
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+            ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_completion_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                else:
+                    return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_completion_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            agent_run_id = resp.json()["agent_run"]["id"]
+            ar_uuid = UUID(agent_run_id)
+
+            # Fetch agent_runs.cost
+            ar_row = _fetchrow("SELECT cost FROM agent_runs WHERE id = $1", ar_uuid)
+            assert ar_row["cost"] is not None
+            db_cost = ar_row["cost"]
+
+            # Fetch all audit events with token_usage in metadata
+            events = _query(
+                "SELECT metadata FROM audit_events WHERE entity_id = $1",
+                ar_uuid,
+            )
+            audited_cost = Decimal("0")
+            for evt in events:
+                meta = evt["metadata"]
+                if isinstance(meta, str):
+                    meta = json.loads(meta)
+                if not meta:
+                    continue
+                usage = meta.get("token_usage")
+                if usage:
+                    audited_cost += compute_token_cost(usage)
+
+            # The sum of token costs from audit events should equal
+            # agent_runs.cost (VAL-EXEC-015).
+            assert audited_cost == db_cost, (
+                f"Sum of audit-event token costs ({audited_cost}) must "
+                f"equal agent_runs.cost ({db_cost})"
+            )
