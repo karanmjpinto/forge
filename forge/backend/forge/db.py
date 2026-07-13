@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -39,3 +40,16 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency that yields a scoped async session."""
     async with SessionLocal() as session:
         yield session
+
+
+def get_session_factory(eng: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    """Return a session factory bound to the given engine.
+
+    Used by Temporal activities which need their own sessions outside
+    the FastAPI request lifecycle.
+    """
+    return async_sessionmaker(
+        bind=eng,
+        expire_on_commit=False,
+        class_=AsyncSession,
+    )

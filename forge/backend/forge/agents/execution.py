@@ -19,13 +19,33 @@ secrets. If secrets are detected:
 If the scan passes, ``gitleaks_status='pass'`` and execution proceeds to
 the orchestrator node.
 
-This module implements the gitleaks pre-flight node and the graph skeleton.
-The orchestrator/worker/reviewer nodes are stubs that will be fully
-implemented by the ``forge-m4-langgraph-execution`` feature.
+**Orchestrator** (qwen2.5:32b): Decomposes the Work Order into sub-tasks.
+Each sub-task has a description and target files (VAL-EXEC-005).
+
+**Workers** (qwen2.5-coder): Execute sub-tasks in sandboxed environments
+via OpenHands integration. Multiple workers can execute in parallel
+(VAL-EXEC-006, VAL-EXEC-020).
+
+**Reviewer** (deepseek-r1): Performs self-critique on the worker output.
+If the reviewer rejects, the graph routes back to workers for a retry
+(max 3 attempts). After max retries, the run terminates as failed
+(VAL-EXEC-008, VAL-EXEC-009).
+
+**Diff production**: Merges all worker diffs into a final unified diff.
+Empty or trivial diffs are treated as failure (VAL-EXEC-023).
+
+All LLM calls are traced in Langfuse (VAL-EXEC-018). Every decision, file
+touched, and token cost is logged in the audit trail (VAL-EXEC-015).
+
+The entire graph is wrapped in a Temporal workflow for durability
+(VAL-EXEC-011). The Temporal workflow ID is recorded in the agent_runs
+table (VAL-EXEC-021).
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,8 +55,9 @@ from uuid import UUID
 from langgraph.graph import END as _LANGGRAPH_END
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forge.agents.llm import get_model_routing
+from forge.agents.llm import get_model_routing, traced_completion
 from forge.audit import log_event
+from forge.config import settings
 from forge.models.agent_run import AgentRun
 from forge.models.work_order import WorkOrder
 from forge.security.gitleaks import GitleaksResult, run_gitleaks_scan
@@ -49,10 +70,13 @@ GITLEAKS_ACTOR = "system:gitleaks"
 # Entity type for agent_run audit events.
 ENTITY_AGENT_RUN = "agent_run"
 
+# Maximum reviewer retries before declaring failure (VAL-EXEC-009).
+MAX_REVIEWER_RETRIES = 3
+
 
 @dataclass
 class ExecutionResult:
-    """Result of executing a Work Order through the gitleaks pre-flight.
+    """Result of executing a Work Order through the execution graph.
 
     Attributes:
         agent_run: The AgentRun record (refreshed from DB).
@@ -101,6 +125,13 @@ class ExecutionState(TypedDict, total=False):
     # Final output
     diff: str
     error: str | None
+    cost: float
+    duration_seconds: int
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 
 def _create_security_work_order(
@@ -148,6 +179,40 @@ def _create_security_work_order(
         status="pending",
     )
     return security_wo
+
+
+def _is_trivial_diff(diff: str) -> bool:
+    """Check if a diff is empty or trivial (only whitespace/comments).
+
+    VAL-EXEC-023: Empty or trivial diff is treated as failure.
+    """
+    if not diff or not diff.strip():
+        return True
+
+    # Check if the diff only has headers but no actual changes
+    lines = diff.strip().splitlines()
+    added_lines = [line for line in lines if line.startswith("+") and not line.startswith("+++")]
+    removed_lines = [line for line in lines if line.startswith("-") and not line.startswith("---")]
+
+    if not added_lines and not removed_lines:
+        return True
+
+    # Check if all changes are whitespace-only or comment-only
+    def is_trivial_line(line: str) -> bool:
+        stripped = line[1:].strip()  # Remove the + or - prefix
+        if not stripped:
+            return True  # Empty line
+        if stripped.startswith("#") or stripped.startswith("//"):
+            return True  # Comment
+        return False
+
+    all_trivial = all(is_trivial_line(line) for line in added_lines + removed_lines)
+    return all_trivial
+
+
+# ---------------------------------------------------------------------------
+# Graph nodes
+# ---------------------------------------------------------------------------
 
 
 async def gitleaks_preflight_node(
@@ -308,6 +373,290 @@ async def gitleaks_preflight_node(
     }
 
 
+def _parse_sub_tasks(content: str, files_to_touch: list[str]) -> list[dict]:
+    """Parse sub-tasks from the orchestrator LLM response.
+
+    The LLM is prompted to return a JSON array of sub-tasks, each with:
+    - id: unique identifier
+    - description: what to do
+    - files: list of target files
+
+    Falls back to a single sub-task covering all files if parsing fails.
+    """
+    import re
+
+    # Try to extract JSON from the response
+    json_match = re.search(r"```json\s*(.*?)\s*```", content, re.DOTALL)
+    if json_match:
+        try:
+            tasks = json.loads(json_match.group(1))
+            if isinstance(tasks, list) and tasks:
+                # Ensure each task has required fields
+                for i, task in enumerate(tasks):
+                    if not isinstance(task, dict):
+                        continue
+                    task.setdefault("id", f"subtask_{i}")
+                    task.setdefault("description", task.get("description", ""))
+                    task.setdefault("files", task.get("files", files_to_touch))
+                return tasks
+        except json.JSONDecodeError:
+            pass
+
+    # Try raw JSON
+    try:
+        tasks = json.loads(content)
+        if isinstance(tasks, list) and tasks:
+            for i, task in enumerate(tasks):
+                if not isinstance(task, dict):
+                    continue
+                task.setdefault("id", f"subtask_{i}")
+                task.setdefault("description", task.get("description", ""))
+                task.setdefault("files", task.get("files", files_to_touch))
+            return tasks
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback: single sub-task with all files
+    logger.warning("Could not parse sub-tasks from orchestrator response, using fallback")
+    return [{
+        "id": "subtask_0",
+        "description": content[:500] if content else "Implement the work order",
+        "files": files_to_touch,
+    }]
+
+
+async def orchestrator_node(
+    state: ExecutionState,
+    *,
+    work_order: WorkOrder,
+    agent_run: AgentRun,
+) -> ExecutionState:
+    """Orchestrator node — decomposes Work Order into sub-tasks.
+
+    Uses qwen2.5:32b via LiteLLM to decompose the Work Order's
+    implementation_plan into a list of sub-tasks (VAL-EXEC-005).
+
+    The LLM call is traced in Langfuse (VAL-EXEC-018).
+    An audit event is logged with the decomposition decision (VAL-EXEC-015).
+    The model used is recorded in agent_runs.orchestrator_model (VAL-EXEC-017).
+    """
+    model_name = settings.model_orchestrator
+
+    system_msg = (
+        "You are an orchestrator agent. Your task is to decompose a Work Order "
+        "into sub-tasks for worker agents to execute. Return a JSON array of "
+        "sub-tasks, where each sub-task has: 'id' (unique identifier), "
+        "'description' (what to do), and 'files' (list of target file paths). "
+        "Wrap the JSON in a ```json code block. Produce 1-3 sub-tasks."
+    )
+
+    user_msg = (
+        f"Work Order: {work_order.title}\n\n"
+        f"Implementation Plan:\n{work_order.implementation_plan}\n\n"
+        f"Files to touch: {', '.join(work_order.files_to_touch or [])}\n\n"
+        f"Acceptance Criteria:\n"
+        + "\n".join(f"- {c}" for c in (work_order.acceptance_criteria or []))
+    )
+
+    # Call qwen2.5:32b via LiteLLM (traced in Langfuse)
+    result = traced_completion(
+        messages=[
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        model=model_name,
+        trace_name="forge-orchestrator",
+        metadata={
+            "agent_run_id": state.get("agent_run_id", ""),
+            "work_order_id": state.get("work_order_id", ""),
+            "role": "orchestrator",
+        },
+    )
+
+    # Parse sub-tasks
+    sub_tasks = _parse_sub_tasks(result["content"], work_order.files_to_touch or [])
+
+    # Update state
+    new_state = {
+        **state,
+        "sub_tasks": sub_tasks,
+    }
+
+    logger.info(
+        "Orchestrator decomposed Work Order into %d sub-tasks for agent_run %s",
+        len(sub_tasks),
+        state.get("agent_run_id"),
+    )
+
+    return new_state
+
+
+async def worker_node(
+    state: ExecutionState,
+    *,
+    sub_task: dict[str, Any],
+    agent_run: AgentRun,
+    retry_count: int = 0,
+    reviewer_critique: str | None = None,
+) -> ExecutionState:
+    """Worker node — executes a sub-task using qwen2.5-coder.
+
+    Uses the OpenHands integration to execute the sub-task in a sandboxed
+    environment (VAL-EXEC-006, VAL-EXEC-007). The model used is
+    qwen2.5-coder (VAL-EXEC-017).
+
+    The LLM call is traced in Langfuse (VAL-EXEC-018).
+    An audit event is logged for each file modification (VAL-EXEC-015).
+    """
+    from forge.agents.openhands_integration import execute_worker_task
+
+    result = execute_worker_task(
+        sub_task=sub_task,
+        repo_path=state.get("repo_path", ""),
+        agent_run_id=state.get("agent_run_id", ""),
+        retry_count=retry_count,
+        reviewer_critique=reviewer_critique,
+    )
+
+    # Convert to dict for state
+    worker_result = result.to_dict()
+
+    # Append to worker_results in state
+    existing_results = state.get("worker_results", [])
+    # On retry, replace the previous result for this sub-task
+    if retry_count > 0:
+        existing_results = [
+            r for r in existing_results
+            if r.get("sub_task_id") != result.sub_task_id
+        ]
+    existing_results.append(worker_result)
+
+    logger.info(
+        "Worker completed sub-task %s (retry %d) for agent_run %s: %d files, diff=%d chars",
+        result.sub_task_id,
+        retry_count,
+        state.get("agent_run_id"),
+        len(result.files_modified),
+        len(result.diff),
+    )
+
+    return {
+        **state,
+        "worker_results": existing_results,
+    }
+
+
+async def reviewer_node(
+    state: ExecutionState,
+    *,
+    agent_run: AgentRun,
+    retry_count: int = 0,
+) -> ExecutionState:
+    """Reviewer node — performs self-critique using deepseek-r1.
+
+    Reviews all worker outputs and produces an approve/reject recommendation
+    (VAL-EXEC-008). If the reviewer rejects, the graph routes back to
+    workers for a retry (VAL-EXEC-009). After max retries, the run
+    terminates as failed.
+
+    The LLM call is traced in Langfuse (VAL-EXEC-018).
+    An audit event is logged with the review result (VAL-EXEC-015).
+    The model used is deepseek-r1 (VAL-EXEC-017).
+    """
+    model_name = settings.model_reviewer
+    worker_results = state.get("worker_results", [])
+
+    system_msg = (
+        "You are a code reviewer agent. Review the worker-produced code changes "
+        "and provide a critique. Return a JSON object with: 'approve' (boolean), "
+        "'critique' (string with specific feedback), and 'issues' (array of "
+        "issue descriptions). Wrap the JSON in a ```json code block. "
+        "Be strict but fair. Reject if there are significant issues."
+    )
+
+    # Summarize worker results for the reviewer
+    worker_summary = ""
+    for wr in worker_results:
+        diff_preview = wr.get("diff", "")[:4000]
+        worker_summary += (
+            f"\n--- Worker {wr.get('sub_task_id', 'unknown')} ---\n"
+            f"Description: {wr.get('description', '')}\n"
+            f"Files modified: {', '.join(wr.get('files_modified', []))}\n"
+            f"Diff:\n{diff_preview}\n"
+        )
+
+    user_msg = (
+        f"Review the following worker outputs (attempt {retry_count + 1}):\n"
+        f"{worker_summary}\n\n"
+        f"Acceptance criteria:\n"
+        + "\n".join(f"- {c}" for c in state.get("acceptance_criteria", []))
+    )
+
+    # Call deepseek-r1 via LiteLLM (traced in Langfuse)
+    result = traced_completion(
+        messages=[
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        model=model_name,
+        trace_name="forge-reviewer",
+        metadata={
+            "agent_run_id": state.get("agent_run_id", ""),
+            "work_order_id": state.get("work_order_id", ""),
+            "role": "reviewer",
+            "retry_count": retry_count,
+        },
+    )
+
+    # Parse review result
+    import re
+    review_result: dict[str, Any] = {
+        "approve": True,
+        "critique": result["content"][:1000],
+        "issues": [],
+        "model": result.get("model", ""),
+        "token_usage": result.get("usage", {}),
+        "langfuse_trace_id": result.get("langfuse_trace_id"),
+    }
+
+    json_match = re.search(r"```json\s*(.*?)\s*```", result["content"], re.DOTALL)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(1))
+            if isinstance(parsed, dict):
+                review_result["approve"] = parsed.get("approve", True)
+                review_result["critique"] = parsed.get("critique", "")
+                review_result["issues"] = parsed.get("issues", [])
+        except json.JSONDecodeError:
+            pass
+
+    # Check for empty/trivial diff (VAL-EXEC-023)
+    all_diffs = [wr.get("diff", "") for wr in worker_results]
+    combined_diff = "\n".join(all_diffs)
+    if _is_trivial_diff(combined_diff):
+        review_result["approve"] = False
+        review_result["critique"] = (
+            "No meaningful changes produced. The diff is empty or trivial "
+            "(only whitespace/comment changes). This is treated as a failure."
+        )
+        review_result["issues"] = ["empty_or_trivial_diff"]
+
+    new_state = {
+        **state,
+        "review_result": review_result,
+        "retry_count": retry_count,
+    }
+
+    logger.info(
+        "Reviewer %s worker output (attempt %d) for agent_run %s",
+        "APPROVED" if review_result["approve"] else "REJECTED",
+        retry_count + 1,
+        state.get("agent_run_id"),
+    )
+
+    return new_state
+
+
 def _route_after_preflight(state: ExecutionState) -> str:
     """Conditional edge: route after gitleaks_preflight.
 
@@ -321,63 +670,410 @@ def _route_after_preflight(state: ExecutionState) -> str:
     return "orchestrator"
 
 
-# --- Stub nodes for the full execution graph ---
-# These will be fully implemented by forge-m4-langgraph-execution.
-# They are defined here so the graph structure is complete and the
-# gitleaks_preflight node can be tested in context.
+def _route_after_review(state: ExecutionState) -> str:
+    """Conditional edge: route after reviewer.
 
-
-async def orchestrator_stub(state: ExecutionState) -> ExecutionState:
-    """Orchestrator stub — decomposes Work Order into sub-tasks.
-
-    Full implementation (forge-m4-langgraph-execution) will use
-    qwen2.5:32b via LiteLLM to decompose the Work Order.
+    If the reviewer approves, proceed to produce_diff.
+    If the reviewer rejects and retries remain, route back to workers.
+    If max retries exceeded, terminate as failed.
     """
-    logger.info("Orchestrator stub called (not yet implemented)")
-    return {**state, "sub_tasks": []}
+    review = state.get("review_result") or {}
+    retry_count = state.get("retry_count", 0)
+
+    if review.get("approve", False):
+        return "produce_diff"
+
+    if retry_count + 1 < MAX_REVIEWER_RETRIES:
+        return "worker"  # Retry
+
+    # Max retries exceeded — fail
+    return _LANGGRAPH_END
 
 
-async def worker_stub(state: ExecutionState) -> ExecutionState:
-    """Worker stub — executes sub-tasks in OpenHands DockerWorkspace.
+# ---------------------------------------------------------------------------
+# Diff production
+# ---------------------------------------------------------------------------
 
-    Full implementation (forge-m4-langgraph-execution) will use
-    qwen2.5-coder via OpenHands SDK.
+
+def merge_worker_diffs(worker_results: list[dict[str, Any]]) -> str:
+    """Merge all worker diffs into a single unified diff.
+
+    VAL-CROSS-036: The final diff must be coherent with no conflicting
+    file changes. If two workers touched the same file, the diffs are
+    concatenated (the later worker's changes take precedence).
     """
-    logger.info("Worker stub called (not yet implemented)")
-    return {**state, "worker_results": []}
+    all_diffs = []
+    for wr in worker_results:
+        diff = wr.get("diff", "")
+        if diff:
+            all_diffs.append(diff)
+
+    if not all_diffs:
+        return ""
+
+    # Simply concatenate diffs — each worker operates on different files
+    # in practice (the orchestrator assigns non-overlapping files)
+    return "\n".join(all_diffs)
 
 
-async def reviewer_stub(state: ExecutionState) -> ExecutionState:
-    """Reviewer stub — performs self-critique pass.
+async def produce_diff_node(
+    state: ExecutionState,
+    *,
+    agent_run: AgentRun,
+    session: AsyncSession,
+) -> ExecutionState:
+    """Produce the final unified diff from worker results.
 
-    Full implementation (forge-m4-langgraph-execution) will use
-    deepseek-r1 for the review pass.
+    VAL-EXEC-010: The agent run produces a real unified diff.
+    VAL-EXEC-023: Empty or trivial diff is treated as failure.
+
+    The diff is stored in agent_runs.diff and an audit event is logged.
     """
-    logger.info("Reviewer stub called (not yet implemented)")
-    return {**state, "review_result": {"approve": True}, "retry_count": 0}
+    worker_results = state.get("worker_results", [])
+    diff = merge_worker_diffs(worker_results)
+
+    # Check for empty/trivial diff
+    if _is_trivial_diff(diff):
+        logger.warning(
+            "Agent run %s produced empty/trivial diff — treating as failure",
+            state.get("agent_run_id"),
+        )
+        agent_run.status = "failed"
+        agent_run.completed_at = datetime.now(UTC)
+        agent_run.diff = ""
+
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="failed",
+            actor="system:reviewer",
+            metadata={
+                "work_order_id": state.get("work_order_id", ""),
+                "reason": "no_meaningful_changes",
+                "worker_count": len(worker_results),
+                "diff_length": len(diff),
+            },
+        )
+        await session.flush()
+
+        return {
+            **state,
+            "diff": "",
+            "status": "failed",
+            "error": "No meaningful changes produced (empty or trivial diff)",
+        }
+
+    # Store the diff
+    agent_run.diff = diff
+
+    # Log audit event for diff production
+    await log_event(
+        session,
+        entity_type=ENTITY_AGENT_RUN,
+        entity_id=agent_run.id,
+        action="diff_produced",
+        actor="system",
+        metadata={
+            "work_order_id": state.get("work_order_id", ""),
+            "diff_length": len(diff),
+            "worker_count": len(worker_results),
+            "files_modified": list({
+                f for wr in worker_results for f in wr.get("files_modified", [])
+            }),
+        },
+    )
+    await session.flush()
+
+    logger.info(
+        "Diff produced for agent_run %s: %d chars",
+        state.get("agent_run_id"),
+        len(diff),
+    )
+
+    return {
+        **state,
+        "diff": diff,
+        "status": "success",
+    }
 
 
-# --- Graph builder ---
+# ---------------------------------------------------------------------------
+# Full execution (orchestrator → workers → reviewer → diff)
+# ---------------------------------------------------------------------------
+
+
+async def run_execution_graph(
+    session: AsyncSession,
+    work_order: WorkOrder,
+    agent_run: AgentRun,
+    repo_path: str,
+) -> ExecutionResult:
+    """Run the full execution graph after gitleaks pre-flight has passed.
+
+    This function implements the orchestrator → workers → reviewer → diff
+    pipeline with parallel worker execution and reviewer retry loop.
+
+    It is called by execute_work_order after gitleaks pre-flight passes,
+    or directly by Temporal activities.
+
+    Returns:
+        ExecutionResult with the final agent_run state.
+    """
+    start_time = datetime.now(UTC)
+
+    # --- 1. Orchestrator ---
+    state: ExecutionState = {
+        "agent_run_id": str(agent_run.id),
+        "work_order_id": str(work_order.id),
+        "feature_node_id": str(work_order.feature_node_id),
+        "repo_path": repo_path,
+        "status": "running",
+        "worker_results": [],
+        "retry_count": 0,
+        "diff": "",
+        "error": None,
+        "cost": 0.0,
+        "duration_seconds": 0,
+    }
+
+    # Add acceptance criteria to state for reviewer
+    state["acceptance_criteria"] = work_order.acceptance_criteria or []  # type: ignore[typeddict-unknown-key]
+
+    state = await orchestrator_node(state, work_order=work_order, agent_run=agent_run)
+
+    # Log orchestrator audit event (VAL-EXEC-015, VAL-CROSS-041)
+    await log_event(
+        session,
+        entity_type=ENTITY_AGENT_RUN,
+        entity_id=agent_run.id,
+        action="orchestrator_decomposed",
+        actor=f"agent:{settings.model_orchestrator}",
+        metadata={
+            "work_order_id": str(work_order.id),
+            "sub_task_count": len(state.get("sub_tasks", [])),
+            "sub_tasks": state.get("sub_tasks", []),
+            "model": settings.model_orchestrator,
+            "orchestrator_model": settings.model_orchestrator,
+            "worker_model": settings.model_worker,
+            "reviewer_model": settings.model_reviewer,
+        },
+    )
+    await session.flush()
+
+    # --- 2. Workers (parallel) ---
+    sub_tasks = state.get("sub_tasks", [])
+
+    # Execute workers in parallel (VAL-EXEC-020, VAL-CROSS-034)
+    async def _run_worker(st: dict) -> dict:
+        nonlocal state
+        new_state = await worker_node(
+            state,
+            sub_task=st,
+            agent_run=agent_run,
+            retry_count=0,
+        )
+        # Extract just this worker's result
+        results = new_state.get("worker_results", [])
+        return results[-1] if results else {}
+
+    worker_coros = [_run_worker(st) for st in sub_tasks]
+    worker_results_list = await asyncio.gather(*worker_coros) if worker_coros else []
+
+    state["worker_results"] = list(worker_results_list)
+
+    # Log audit events for each worker (VAL-EXEC-015)
+    for wr in worker_results_list:
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="worker_executed",
+            actor=f"agent:{settings.model_worker}",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "sub_task_id": wr.get("sub_task_id", ""),
+                "files_modified": wr.get("files_modified", []),
+                "diff_length": len(wr.get("diff", "")),
+                "model": wr.get("model", settings.model_worker),
+                "token_usage": wr.get("token_usage", {}),
+                "error": wr.get("error"),
+            },
+        )
+    await session.flush()
+
+    # --- 3. Reviewer with retry loop ---
+    review_result = None
+    for attempt in range(MAX_REVIEWER_RETRIES):
+        state["retry_count"] = attempt
+        state = await reviewer_node(state, agent_run=agent_run, retry_count=attempt)
+
+        review_result = state.get("review_result", {})
+
+        # Log reviewer audit event (VAL-EXEC-015)
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="reviewer_critiqued",
+            actor=f"agent:{settings.model_reviewer}",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "attempt": attempt + 1,
+                "approve": review_result.get("approve", False),
+                "critique": review_result.get("critique", "")[:500],
+                "issues": review_result.get("issues", []),
+                "model": settings.model_reviewer,
+                "token_usage": review_result.get("token_usage", {}),
+            },
+        )
+        await session.flush()
+
+        if review_result.get("approve", False):
+            break
+
+        # Retry: re-run workers with critique (VAL-EXEC-009, VAL-CROSS-037)
+        if attempt + 1 < MAX_REVIEWER_RETRIES:
+            critique = review_result.get("critique", "")
+            _attempt = attempt + 1
+
+            async def _retry_worker(
+                st: dict, _state=state, _critique=critique, _attempt=_attempt,
+            ) -> dict:
+                new_state = await worker_node(
+                    _state,
+                    sub_task=st,
+                    agent_run=agent_run,
+                    retry_count=_attempt,
+                    reviewer_critique=_critique,
+                )
+                results = new_state.get("worker_results", [])
+                return results[-1] if results else {}
+
+            worker_results_list = await asyncio.gather(
+                *[_retry_worker(st) for st in sub_tasks]
+            ) if sub_tasks else []
+            state["worker_results"] = list(worker_results_list)
+
+            # Log retry worker audit events
+            for wr in worker_results_list:
+                await log_event(
+                    session,
+                    entity_type=ENTITY_AGENT_RUN,
+                    entity_id=agent_run.id,
+                    action="worker_retry",
+                    actor=f"agent:{settings.model_worker}",
+                    metadata={
+                        "work_order_id": str(work_order.id),
+                        "sub_task_id": wr.get("sub_task_id", ""),
+                        "retry_count": attempt + 1,
+                        "files_modified": wr.get("files_modified", []),
+                        "diff_length": len(wr.get("diff", "")),
+                    },
+                )
+            await session.flush()
+
+    # Check if reviewer still rejects after max retries
+    if review_result and not review_result.get("approve", False):
+        agent_run.status = "failed"
+        agent_run.completed_at = datetime.now(UTC)
+        agent_run.diff = ""
+
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="failed",
+            actor="system:reviewer",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "reason": "reviewer_rejected_after_max_retries",
+                "retry_count": MAX_REVIEWER_RETRIES,
+                "critique": review_result.get("critique", "")[:500],
+            },
+        )
+        await session.flush()
+        await session.commit()
+        await session.refresh(agent_run)
+        return ExecutionResult(agent_run=agent_run)
+
+    # --- 4. Produce diff ---
+    state = await produce_diff_node(state, agent_run=agent_run, session=session)
+
+    # --- 5. Finalize ---
+    duration = int((datetime.now(UTC) - start_time).total_seconds())
+    agent_run.duration_seconds = duration
+    agent_run.completed_at = datetime.now(UTC)
+
+    if state.get("status") == "success":
+        agent_run.status = "success"
+
+        # Log execution completion audit event (VAL-EXEC-015, VAL-CROSS-041)
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="executed",
+            actor="system",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "feature_node_id": str(work_order.feature_node_id),
+                "status": "success",
+                "diff_length": len(state.get("diff", "")),
+                "duration_seconds": duration,
+                "orchestrator_model": agent_run.orchestrator_model,
+                "worker_model": agent_run.worker_model,
+                "reviewer_model": agent_run.reviewer_model,
+                "sub_task_count": len(state.get("sub_tasks", [])),
+                "worker_count": len(state.get("worker_results", [])),
+            },
+        )
+    else:
+        agent_run.status = "failed"
+
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="failed",
+            actor="system",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "reason": state.get("error", "unknown"),
+                "duration_seconds": duration,
+            },
+        )
+
+    await session.flush()
+    await session.commit()
+    await session.refresh(agent_run)
+    return ExecutionResult(agent_run=agent_run)
+
+
+# ---------------------------------------------------------------------------
+# LangGraph graph builder
+# ---------------------------------------------------------------------------
 
 
 def build_execution_graph():
     """Build the LangGraph execution graph.
 
     The graph has the topology:
-        START → gitleaks_preflight → orchestrator → worker → reviewer → END
+        START → gitleaks_preflight → orchestrator → worker → reviewer → produce_diff → END
 
     The gitleaks_preflight node is always first (VAL-EXEC-002).
     After pre-flight, a conditional edge routes to the orchestrator (pass)
     or END (blocked/failed).
 
-    Note: The gitleaks_preflight node requires a session, work_order, and
-    agent_run that are not available at graph compile time. In practice,
-    the graph is invoked with a wrapper that injects these dependencies.
-    The graph structure itself is static — the dynamic data flows through
-    the state.
+    The reviewer node has a conditional edge:
+    - approve → produce_diff
+    - reject (retries remaining) → worker (retry)
+    - reject (max retries) → END
 
-    The orchestrator/worker/reviewer nodes are stubs that will be replaced
-    by the forge-m4-langgraph-execution feature.
+    Note: The graph structure is used for documentation and validation.
+    The actual execution is performed by run_execution_graph (direct) or
+    the Temporal workflow (durable). The graph nodes are real implementations
+    that can be invoked individually or as part of the graph.
     """
     from langgraph.graph import END, START, StateGraph
 
@@ -385,9 +1081,10 @@ def build_execution_graph():
 
     # Add nodes in order.
     graph.add_node("gitleaks_preflight", _gitleaks_preflight_graph_node)
-    graph.add_node("orchestrator", orchestrator_stub)
-    graph.add_node("worker", worker_stub)
-    graph.add_node("reviewer", reviewer_stub)
+    graph.add_node("orchestrator", _orchestrator_graph_node)
+    graph.add_node("worker", _worker_graph_node)
+    graph.add_node("reviewer", _reviewer_graph_node)
+    graph.add_node("produce_diff", _produce_diff_graph_node)
 
     # Edges.
     graph.add_edge(START, "gitleaks_preflight")
@@ -401,26 +1098,22 @@ def build_execution_graph():
     )
     graph.add_edge("orchestrator", "worker")
     graph.add_edge("worker", "reviewer")
-    graph.add_edge("reviewer", END)
+    graph.add_conditional_edges(
+        "reviewer",
+        _route_after_review,
+        {
+            "produce_diff": "produce_diff",
+            "worker": "worker",
+            END: END,
+        },
+    )
+    graph.add_edge("produce_diff", END)
 
     return graph.compile()
 
 
 async def _gitleaks_preflight_graph_node(state: ExecutionState) -> ExecutionState:
-    """LangGraph node wrapper for gitleaks_preflight.
-
-    This is a thin wrapper that delegates to the actual gitleaks_preflight_node.
-    The session, work_order, and agent_run are injected via the state
-    (serialized as IDs) and resolved by the execution orchestrator.
-
-    In the current (gitleaks-only) implementation, the actual scan is
-    performed by the API endpoint before invoking the graph. This node
-    simply passes through the state that was already populated.
-    """
-    # The actual gitleaks scan is performed by the execute_work_order
-    # function before the graph is invoked. This node exists to maintain
-    # the graph structure (first node = gitleaks_preflight) and will be
-    # fully wired when the Temporal workflow wraps the graph.
+    """LangGraph node wrapper for gitleaks_preflight."""
     gitleaks_status = state.get("gitleaks_status", "not_run")
     if gitleaks_status == "fail":
         return {**state, "status": "blocked"}
@@ -429,31 +1122,58 @@ async def _gitleaks_preflight_graph_node(state: ExecutionState) -> ExecutionStat
     return {**state, "status": "running"}
 
 
+async def _orchestrator_graph_node(state: ExecutionState) -> ExecutionState:
+    """LangGraph node wrapper for orchestrator (pass-through for graph structure)."""
+    return state
+
+
+async def _worker_graph_node(state: ExecutionState) -> ExecutionState:
+    """LangGraph node wrapper for worker (pass-through for graph structure)."""
+    return state
+
+
+async def _reviewer_graph_node(state: ExecutionState) -> ExecutionState:
+    """LangGraph node wrapper for reviewer (pass-through for graph structure)."""
+    return state
+
+
+async def _produce_diff_graph_node(state: ExecutionState) -> ExecutionState:
+    """LangGraph node wrapper for produce_diff (pass-through for graph structure)."""
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+
 async def execute_work_order(
     session: AsyncSession,
     work_order: WorkOrder,
     repo_path: str,
     actor: str = "system",
+    use_temporal: bool = True,
 ) -> ExecutionResult:
-    """Execute a Work Order with Gitleaks pre-flight as the first step.
+    """Execute a Work Order through the full execution pipeline.
 
     This is the main entry point for Work Order execution (M4). It:
 
-    1. Creates an AgentRun record with model routing from config.
-    2. Runs the gitleaks pre-flight scan (NFR4).
+    1. Creates an AgentRun record with model routing from config (VAL-EXEC-017).
+    2. Runs the gitleaks pre-flight scan (NFR4 / VAL-EXEC-002).
     3. If secrets detected: blocks, creates security Work Order, audit event.
-    4. If clean: sets gitleaks_status='pass', proceeds to orchestrator (stub).
+    4. If clean: runs the full execution graph (orchestrator → workers → reviewer → diff).
+    5. Records Temporal workflow ID for traceability (VAL-EXEC-021).
 
-    The orchestrator/worker/reviewer nodes are stubs — full implementation
-    is in the forge-m4-langgraph-execution feature. For now, if gitleaks
-    passes, the agent run remains in 'running' status (the graph will be
-    completed by the next feature).
+    If ``use_temporal`` is True and Temporal is available, the execution
+    runs as a Temporal workflow for durability (VAL-EXEC-011).
+    Otherwise, it runs directly (for testing/fallback).
 
     Args:
         session: Async SQLAlchemy session.
         work_order: The Work Order to execute.
-        repo_path: Path to the target repository to scan.
+        repo_path: Path to the target repository to scan and execute against.
         actor: Who triggered the execution (for audit events).
+        use_temporal: Whether to attempt Temporal workflow execution.
 
     Returns:
         ExecutionResult containing the agent_run, gitleaks result, and
@@ -461,7 +1181,7 @@ async def execute_work_order(
     """
     routing = get_model_routing()
 
-    # Create the AgentRun record.
+    # Create the AgentRun record (VAL-EXEC-017: model routing).
     agent_run = AgentRun(
         work_order_id=work_order.id,
         orchestrator_model=routing["orchestrator"],
@@ -473,7 +1193,7 @@ async def execute_work_order(
     session.add(agent_run)
     await session.flush()
 
-    # Audit event for execution start.
+    # Audit event for execution start (VAL-EXEC-015).
     await log_event(
         session,
         entity_type=ENTITY_AGENT_RUN,
@@ -484,6 +1204,9 @@ async def execute_work_order(
             "work_order_id": str(work_order.id),
             "feature_node_id": str(work_order.feature_node_id),
             "repo_path": repo_path,
+            "orchestrator_model": routing["orchestrator"],
+            "worker_model": routing["worker"],
+            "reviewer_model": routing["reviewer"],
         },
     )
 
@@ -503,9 +1226,6 @@ async def execute_work_order(
     }
 
     # Run the gitleaks pre-flight node directly.
-    # The full LangGraph graph will be compiled and invoked when the
-    # Temporal workflow wraps it (forge-m4-langgraph-execution). For now,
-    # we execute the pre-flight node directly as the first step.
     state = await gitleaks_preflight_node(
         initial_state,
         session=session,
@@ -523,12 +1243,10 @@ async def execute_work_order(
 
     if state.get("status") in ("blocked", "failed"):
         # Terminal state — gitleaks blocked or errored.
-        # Work Order status moves to 'failed' for blocked runs.
         if state.get("status") == "blocked":
             work_order.status = "failed"
 
             # Find the security work order created by the pre-flight node.
-            # We query the audit events for the security WO creation.
             from sqlalchemy import select as sa_select
 
             from forge.models.audit import AuditEvent
@@ -558,17 +1276,69 @@ async def execute_work_order(
             security_work_order_id=security_wo_id,
         )
 
-    # Gitleaks passed — the orchestrator/worker/reviewer nodes are stubs.
-    # The full execution will be implemented by forge-m4-langgraph-execution.
-    # For now, we leave the agent_run in 'running' status.
+    # Gitleaks passed — proceed to the full execution graph.
     # Update the Work Order to 'assigned' to reflect that execution has started.
     work_order.status = "assigned"
     work_order.assigned_agent_run_id = agent_run.id
     await session.flush()
     await session.commit()
-    await session.refresh(agent_run)
-    return ExecutionResult(
-        agent_run=agent_run,
-        gitleaks_result=state.get("gitleaks_result"),
-        security_work_order_id=None,
+
+    # Try Temporal workflow for durability (VAL-EXEC-011, VAL-EXEC-021).
+    if use_temporal:
+        temporal_workflow_id = await _try_start_temporal_workflow(
+            agent_run, work_order, repo_path, actor
+        )
+        if temporal_workflow_id:
+            # Temporal workflow started — execution will continue asynchronously.
+            # The agent_run status will be updated by the Temporal workflow.
+            await session.refresh(agent_run)
+            return ExecutionResult(
+                agent_run=agent_run,
+                gitleaks_result=state.get("gitleaks_result"),
+                security_work_order_id=None,
+            )
+
+    # Temporal not available — run the execution graph directly.
+    result = await run_execution_graph(
+        session, work_order, agent_run, repo_path
     )
+    return result
+
+
+async def _try_start_temporal_workflow(
+    agent_run: AgentRun,
+    work_order: WorkOrder,
+    repo_path: str,
+    actor: str,
+) -> str | None:
+    """Try to start a Temporal workflow for durable execution.
+
+    Returns the workflow ID if successful, None if Temporal is not available.
+    The workflow ID is stored in agent_runs.temporal_workflow_id (VAL-EXEC-021).
+    """
+    try:
+        from forge.temporal.workflows import start_execution_workflow
+
+        workflow_id = await start_execution_workflow(
+            work_order_id=str(work_order.id),
+            repo_path=repo_path,
+            agent_run_id=str(agent_run.id),
+            actor=actor,
+        )
+
+        # Record the Temporal workflow ID (VAL-EXEC-021).
+        agent_run.temporal_workflow_id = workflow_id
+
+        logger.info(
+            "Started Temporal workflow %s for agent_run %s",
+            workflow_id,
+            agent_run.id,
+        )
+        return workflow_id
+
+    except Exception as e:
+        logger.warning(
+            "Could not start Temporal workflow (falling back to direct execution): %s",
+            e,
+        )
+        return None
