@@ -201,6 +201,51 @@ export interface TaskTrackingCounts {
 }
 
 // ---------------------------------------------------------------------------
+// Agent Runs (Multi-Agent Execution — M4)
+// ---------------------------------------------------------------------------
+
+/**Agent Run status lifecycle:
+ * pending → running → success | failed
+ * pending → blocked  (gitleaks pre-flight detected secrets)
+ */
+export type AgentRunStatus =
+  | "pending"
+  | "running"
+  | "success"
+  | "failed"
+  | "blocked";
+
+/**Gitleaks pre-flight scan status.*/
+export type GitleaksStatus = "pass" | "fail" | "not_run" | null;
+
+/**Full Agent Run entity (GET /api/agent-runs/{id}).*/
+export interface AgentRun {
+  id: string;
+  work_order_id: string;
+  orchestrator_model: string;
+  worker_model: string;
+  reviewer_model: string;
+  diff: string | null;
+  status: AgentRunStatus;
+  cost: string | null;
+  duration_seconds: number | null;
+  temporal_workflow_id: string | null;
+  gitleaks_status: GitleaksStatus;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+/**Compact list item (GET /api/agent-runs).*/
+export interface AgentRunListItem {
+  id: string;
+  work_order_id: string;
+  status: AgentRunStatus;
+  gitleaks_status: GitleaksStatus;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // Audit Events (read-only query surface)
 // ---------------------------------------------------------------------------
 

@@ -5,6 +5,8 @@ configured on the backend to allow the frontend origin (port 3101).
 */
 
 import type {
+  AgentRun,
+  AgentRunListItem,
   ApprovalRequest,
   ApprovalResponse,
   AuditEvent,
@@ -236,6 +238,33 @@ export async function getTaskTrackingCounts(): Promise<TaskTrackingCounts> {
     cache: "no-store",
   });
   return handle<TaskTrackingCounts>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Agent Runs (Multi-Agent Execution — M4)
+// ---------------------------------------------------------------------------
+
+/**List Agent Runs, optionally filtered by work_order_id or status
+ * (VAL-EXEC-012). Ordered by started_at descending.*/
+export async function listAgentRuns(params: {
+  workOrderId?: string;
+  status?: string;
+} = {}): Promise<AgentRunListItem[]> {
+  const url = new URL(`${API_BASE}/api/agent-runs`);
+  if (params.workOrderId)
+    url.searchParams.set("work_order_id", params.workOrderId);
+  if (params.status) url.searchParams.set("status", params.status);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<AgentRunListItem[]>(res);
+}
+
+/**Retrieve a single Agent Run with full details (VAL-EXEC-012/013/014).
+ * Includes diff, cost, duration, model routing, and gitleaks status.*/
+export async function getAgentRun(id: string): Promise<AgentRun> {
+  const res = await fetch(`${API_BASE}/api/agent-runs/${id}`, {
+    cache: "no-store",
+  });
+  return handle<AgentRun>(res);
 }
 
 // ---------------------------------------------------------------------------
