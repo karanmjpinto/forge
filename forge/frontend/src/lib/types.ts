@@ -155,6 +155,52 @@ export interface WorkOrderListItem {
 }
 
 // ---------------------------------------------------------------------------
+// Task Tracking (Huly fallback mirror — M3)
+// ---------------------------------------------------------------------------
+
+/**entity_type values stored in the task_tracking mirror table.
+ * "feature_node" maps to a Huly epic; "work_order" maps to a Huly task.*/
+export type TaskTrackingEntityType = "feature_node" | "work_order";
+
+/**Kanban column keys. The task_tracking.status column is a free-form
+ * string but the mirror sync writes one of these values. Unknown
+ * statuses are bucketed into an "other" column at render time.*/
+export type TaskTrackingStatus =
+  | "todo"
+  | "in_progress"
+  | "review"
+  | "done"
+  | "blocked"
+  | (string & {});
+
+export interface TaskTrackingEntry {
+  id: string;
+  entity_type: TaskTrackingEntityType;
+  entity_id: string;
+  title: string;
+  /**Huly equivalent: "epic" for feature_nodes, "task" for work_orders.*/
+  huly_equivalent_field: string | null;
+  huly_id: string | null;
+  parent_huly_id: string | null;
+  status: string;
+  assignee: string | null;
+  comments: unknown[] | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/**Response from GET /api/task-tracking/counts (VAL-CROSS-031).*/
+export interface TaskTrackingCounts {
+  forge_approved_feature_nodes: number;
+  forge_work_orders: number;
+  mirror_epics: number;
+  mirror_tasks: number;
+  epics_match: boolean;
+  tasks_match: boolean;
+  mirror_target: string;
+}
+
+// ---------------------------------------------------------------------------
 // Audit Events (read-only query surface)
 // ---------------------------------------------------------------------------
 

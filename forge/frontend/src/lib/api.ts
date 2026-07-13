@@ -16,6 +16,9 @@ import type {
   RequirementCreateInput,
   RequirementListItem,
   RequirementUpdateInput,
+  TaskTrackingCounts,
+  TaskTrackingEntry,
+  TaskTrackingEntityType,
   WorkOrder,
   WorkOrderListItem,
 } from "./types";
@@ -195,6 +198,44 @@ export async function getWorkOrder(id: string): Promise<WorkOrder> {
     cache: "no-store",
   });
   return handle<WorkOrder>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Task Tracking (Huly fallback mirror — M3)
+// ---------------------------------------------------------------------------
+
+/**List task_tracking entries from the Huly fallback mirror
+ * (VAL-CROSS-032). Pass `entityType` to filter to epics
+ * (feature_node) or tasks (work_order).*/
+export async function listTaskTracking(params: {
+  entityType?: TaskTrackingEntityType;
+  status?: string;
+} = {}): Promise<TaskTrackingEntry[]> {
+  const url = new URL(`${API_BASE}/api/task-tracking`);
+  if (params.entityType)
+    url.searchParams.set("entity_type", params.entityType);
+  if (params.status) url.searchParams.set("status", params.status);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<TaskTrackingEntry[]>(res);
+}
+
+/**Retrieve a single task_tracking entry by id.*/
+export async function getTaskTrackingEntry(
+  id: string,
+): Promise<TaskTrackingEntry> {
+  const res = await fetch(`${API_BASE}/api/task-tracking/${id}`, {
+    cache: "no-store",
+  });
+  return handle<TaskTrackingEntry>(res);
+}
+
+/**Compare entity counts between Forge Postgres and the mirror
+ * (VAL-CROSS-031).*/
+export async function getTaskTrackingCounts(): Promise<TaskTrackingCounts> {
+  const res = await fetch(`${API_BASE}/api/task-tracking/counts`, {
+    cache: "no-store",
+  });
+  return handle<TaskTrackingCounts>(res);
 }
 
 // ---------------------------------------------------------------------------
