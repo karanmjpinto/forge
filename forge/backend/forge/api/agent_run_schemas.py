@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class AgentRunOut(BaseModel):
@@ -58,7 +58,13 @@ class ExecuteRequest(BaseModel):
 
 
 class ExecuteResponse(BaseModel):
-    """Response from the execute endpoint."""
+    """Response from the execute endpoint.
+
+    SECURITY: The ``gitleaks_result`` field is automatically redacted via
+    a model validator to ensure raw secrets (``secret`` and ``match``
+    fields in findings) are never exposed in the API response body,
+    even if upstream code accidentally passes unredacted data.
+    """
 
     agent_run: AgentRunOut
     gitleaks_result: dict[str, Any] | None = Field(
@@ -72,3 +78,34 @@ class ExecuteResponse(BaseModel):
             "created for remediation."
         ),
     )
+
+    @model_validator(mode="after")
+    def _redact_gitleaks_secrets(self) -> ExecuteResponse:
+        """Strip secret and match fields from gitleaks findings.
+
+        Defense-in-depth: even if upstream serialization accidentally
+        includes raw secret values, this validator ensures they are
+        removed before the response is sent to the client. This protects
+        against regressions where ``to_dict()`` is used instead of
+        ``to_redacted_dict()``.
+        """
+        if self.gitleaks_result is None:
+            return self
+
+        findings = self.gitleaks_result.get("findings")
+        if isinstance(findings, list):
+            redacted: list[dict[str, Any]] = []
+            for finding in findings:
+                if isinstance(finding, dict):
+                    redacted.append(
+                        {
+                            k: v
+                            for k, v in finding.items()
+                            if k not in ("secret", "match")
+                        }
+                    )
+                else:
+                    redacted.append(finding)
+            self.gitleaks_result = {**self.gitleaks_result, "findings": redacted}
+
+        return self

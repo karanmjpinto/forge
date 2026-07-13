@@ -272,11 +272,13 @@ async def gitleaks_preflight_node(
                 "title": security_wo.title,
                 "type": "security",
                 "triggered_by_agent_run": str(agent_run.id),
-                "gitleaks_findings": result.to_dict(),
+                "gitleaks_findings": result.to_redacted_dict(),
             },
         )
 
         # Audit event for the blocked execution (VAL-EXEC-003 / VAL-GOV-016).
+        # SECURITY: Use to_redacted_dict() so raw secrets are never persisted
+        # in the immutable append-only audit_events table.
         await log_event(
             session,
             entity_type=ENTITY_AGENT_RUN,
@@ -288,7 +290,7 @@ async def gitleaks_preflight_node(
                 "feature_node_id": str(work_order.feature_node_id),
                 "gitleaks_status": "fail",
                 "finding_count": result.finding_count,
-                "findings": [f.to_dict() for f in result.findings],
+                "findings": [f.to_redacted_dict() for f in result.findings],
                 "security_work_order_id": str(security_wo.id),
                 "repo_path": repo_path,
             },
@@ -307,8 +309,8 @@ async def gitleaks_preflight_node(
         return {
             **state,
             "gitleaks_status": "fail",
-            "gitleaks_result": result.to_dict(),
-            "gitleaks_findings": [f.to_dict() for f in result.findings],
+            "gitleaks_result": result.to_redacted_dict(),
+            "gitleaks_findings": [f.to_redacted_dict() for f in result.findings],
             "status": "blocked",
         }
 
@@ -335,7 +337,7 @@ async def gitleaks_preflight_node(
         return {
             **state,
             "gitleaks_status": "error",
-            "gitleaks_result": result.to_dict(),
+            "gitleaks_result": result.to_redacted_dict(),
             "status": "failed",
             "error": result.error,
         }
@@ -367,7 +369,7 @@ async def gitleaks_preflight_node(
     return {
         **state,
         "gitleaks_status": "pass",
-        "gitleaks_result": result.to_dict(),
+        "gitleaks_result": result.to_redacted_dict(),
         "gitleaks_findings": [],
         "status": "running",
     }

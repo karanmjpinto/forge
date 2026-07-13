@@ -67,7 +67,28 @@ class GitleaksFinding:
     match: str  # The raw match string
 
     def to_dict(self) -> dict:
+        """Full serialization including secret and match values.
+
+        WARNING: This exposes raw secrets. Use ``to_redacted_dict()`` for
+        any serialization that will be persisted to audit_events.metadata,
+        returned in API responses, or written to logs.
+        """
         return asdict(self)
+
+    def to_redacted_dict(self) -> dict:
+        """Serialize excluding secret and match fields.
+
+        This is the safe serialization method for audit event metadata,
+        API response bodies, and any other surface where raw secrets
+        must not appear. The ``secret`` and ``match`` fields are removed
+        and a boolean ``secret_redacted`` flag is added so consumers know
+        a secret was detected without seeing its value.
+        """
+        d = asdict(self)
+        d.pop("secret", None)
+        d.pop("match", None)
+        d["secret_redacted"] = True
+        return d
 
 
 @dataclass
@@ -99,11 +120,34 @@ class GitleaksResult:
         return len(self.findings)
 
     def to_dict(self) -> dict:
-        """Serialize to a JSON-safe dict for audit events / API responses."""
+        """Serialize to a JSON-safe dict for audit events / API responses.
+
+        WARNING: This includes raw secret and match values in the findings.
+        Use ``to_redacted_dict()`` for any serialization that will be
+        persisted to audit_events.metadata, returned in API responses,
+        or written to logs.
+        """
         return {
             "status": self.status,
             "finding_count": self.finding_count,
             "findings": [f.to_dict() for f in self.findings],
+            "error": self.error,
+            "scan_duration_seconds": self.scan_duration_seconds,
+            "binary_path": self.binary_path,
+        }
+
+    def to_redacted_dict(self) -> dict:
+        """Serialize excluding secret and match fields from findings.
+
+        This is the safe serialization method for audit event metadata,
+        API response bodies, and any other surface where raw secrets
+        must not appear. Each finding's ``secret`` and ``match`` fields
+        are excluded via ``GitleaksFinding.to_redacted_dict()``.
+        """
+        return {
+            "status": self.status,
+            "finding_count": self.finding_count,
+            "findings": [f.to_redacted_dict() for f in self.findings],
             "error": self.error,
             "scan_duration_seconds": self.scan_duration_seconds,
             "binary_path": self.binary_path,
