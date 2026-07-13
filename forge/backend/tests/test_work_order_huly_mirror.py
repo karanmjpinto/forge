@@ -643,8 +643,12 @@ class TestNoWriteBack:
 
     def test_no_reverse_sync_endpoint_exists(self, client):
         """No API endpoint pulls data back from Huly into Forge. The
-        task_tracking API is read-only (GET only)."""
-        # Verify there are no POST/PUT/PATCH/DELETE endpoints on task_tracking.
+        task_tracking API is read-only (GET only) except for the
+        ``POST /reconcile`` maintenance endpoint, which cleans up local
+        drift (orphaned entries + backfills) — it does NOT read from
+        Huly and does NOT violate the one-way mirror."""
+        # Verify there are no POST/PUT/PATCH/DELETE endpoints on
+        # task_tracking EXCEPT for the reconcile maintenance endpoint.
         openapi = client.get("/openapi.json").json()
         tt_paths = {
             path: methods
@@ -654,6 +658,10 @@ class TestNoWriteBack:
         for path, methods in tt_paths.items():
             for method in methods:
                 if method.lower() in ("post", "put", "patch", "delete"):
+                    # The reconcile endpoint is an allowed maintenance
+                    # operation — it does not read from Huly.
+                    if path.endswith("/reconcile") and method.lower() == "post":
+                        continue
                     pytest.fail(
                         f"Found mutating endpoint {method.upper()} {path} on "
                         "task_tracking — one-way mirror violated"

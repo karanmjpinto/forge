@@ -28,6 +28,7 @@ ACTION_EXTRACTED = "extracted"
 ACTION_SYNCED = "synced"
 ACTION_SYNC_FAILED = "sync_failed"
 ACTION_STATUS_CHANGED = "status_changed"
+ACTION_RECONCILED = "reconciled"
 
 
 async def log_event(
