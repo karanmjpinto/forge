@@ -49,6 +49,23 @@ os.environ.setdefault("LANGFUSE_HOST", settings.langfuse_host)
 # via OpenTelemetry.
 
 
+def get_model_routing() -> dict[str, str]:
+    """Return the model routing configuration from settings.
+
+    Maps agent roles to configured Ollama model names:
+    - orchestrator: qwen2.5:32b (planning/coordination)
+    - worker: qwen2.5-coder (code implementation)
+    - reviewer: deepseek-r1 (self-critique, NOT authoritative for security)
+    - embedding: nomic-embed-text (codebase indexing)
+    """
+    return {
+        "orchestrator": settings.model_orchestrator,
+        "worker": settings.model_worker,
+        "reviewer": settings.model_reviewer,
+        "embedding": settings.model_embedding,
+    }
+
+
 @lru_cache(maxsize=1)
 def get_langfuse_client() -> Langfuse:
     """Return a singleton Langfuse client configured for the existing instance."""

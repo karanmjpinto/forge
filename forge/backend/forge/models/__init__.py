@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from forge.models.agent_run import AgentRun
 from forge.models.audit import AuditEvent
 from forge.models.code_chunk import CodeChunk
 from forge.models.feature_node import FeatureNode
@@ -10,6 +11,7 @@ from forge.models.task_tracking import TaskTracking
 from forge.models.work_order import WorkOrder
 
 __all__ = [
+    "AgentRun",
     "AuditEvent",
     "CodeChunk",
     "FeatureNode",

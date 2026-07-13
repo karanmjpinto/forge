@@ -19,6 +19,7 @@ ENTITY_REQUIREMENT = "requirement"
 ENTITY_FEATURE_NODE = "feature_node"
 ENTITY_TASK_TRACKING = "task_tracking"
 ENTITY_WORK_ORDER = "work_order"
+ENTITY_AGENT_RUN = "agent_run"
 ACTION_CREATED = "created"
 ACTION_UPDATED = "updated"
 ACTION_ARCHIVED = "archived"
@@ -29,6 +30,10 @@ ACTION_SYNCED = "synced"
 ACTION_SYNC_FAILED = "sync_failed"
 ACTION_STATUS_CHANGED = "status_changed"
 ACTION_RECONCILED = "reconciled"
+ACTION_STARTED = "started"
+ACTION_BLOCKED = "blocked"
+ACTION_GITLEAKS_PASSED = "gitleaks_passed"
+ACTION_FAILED = "failed"
 
 
 async def log_event(

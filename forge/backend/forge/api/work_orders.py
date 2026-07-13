@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from forge.agents.execution import execute_work_order
 from forge.agents.workorder_generator import generate_work_order
 from forge.audit import (
     ACTION_CREATED,
@@ -43,6 +44,7 @@ from forge.models.feature_node import FeatureNode
 from forge.models.requirement import Requirement
 from forge.models.work_order import WorkOrder
 
+from .agent_run_schemas import ExecuteRequest, ExecuteResponse
 from .work_order_schemas import (
     VALID_TRANSITIONS,
     VALID_WORK_ORDER_STATUSES,
@@ -298,3 +300,51 @@ async def update_work_order_status(
     await session.commit()
     await session.refresh(wo)
     return wo
+
+
+# ---------------------------------------------------------------------------
+# POST /api/work-orders/{id}/execute
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{wo_id}/execute",
+    response_model=ExecuteResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Execute a Work Order with Gitleaks pre-flight (M4)",
+)
+async def execute_work_order_endpoint(
+    wo_id: UUID,
+    payload: ExecuteRequest,
+    session: AsyncSession = Depends(get_session),
+) -> ExecuteResponse:
+    """Trigger execution of a Work Order.
+
+    The first step is always a Gitleaks pre-flight secrets scan on the
+    target repo (NFR4 / VAL-EXEC-002). If secrets are detected:
+
+    - ``agent_runs.status`` is set to ``blocked``
+    - ``agent_runs.gitleaks_status`` is set to ``fail``
+    - A security Work Order is created (VAL-EXEC-003 / VAL-CROSS-015)
+    - An audit event with ``action='blocked'`` is recorded
+    - No OpenHands sandbox is spawned (VAL-CROSS-014)
+
+    If the scan passes, ``gitleaks_status='pass'`` and the run proceeds
+    to the orchestrator node (VAL-CROSS-017).
+    """
+    wo = await _get_work_order_or_404(session, wo_id)
+
+    result = await execute_work_order(
+        session,
+        wo,
+        repo_path=payload.repo_path,
+        actor=payload.actor,
+    )
+
+    from .agent_run_schemas import AgentRunOut
+
+    return ExecuteResponse(
+        agent_run=AgentRunOut.model_validate(result.agent_run),
+        gitleaks_result=result.gitleaks_result,
+        security_work_order_id=result.security_work_order_id,
+    )
