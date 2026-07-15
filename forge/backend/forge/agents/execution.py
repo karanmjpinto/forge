@@ -1074,6 +1074,27 @@ async def run_execution_graph(
                 "cost": str(agent_run.cost),
             },
         )
+        # Also log the "executed" event on failure so that the audit trail
+        # always has an "executed" event when the run reaches a terminal
+        # state, regardless of success or failure.
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="executed",
+            actor="system",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "feature_node_id": str(work_order.feature_node_id),
+                "status": "failed",
+                "reason": "reviewer_rejected_after_max_retries",
+                "duration_seconds": int((datetime.now(UTC) - start_time).total_seconds()),
+                "orchestrator_model": agent_run.orchestrator_model,
+                "worker_model": agent_run.worker_model,
+                "reviewer_model": agent_run.reviewer_model,
+                "cost": str(agent_run.cost) if agent_run.cost is not None else None,
+            },
+        )
         await session.flush()
         await session.commit()
         await session.refresh(agent_run)
@@ -1124,6 +1145,27 @@ async def run_execution_graph(
                 "work_order_id": str(work_order.id),
                 "reason": state.get("error", "unknown"),
                 "duration_seconds": duration,
+                "cost": str(agent_run.cost) if agent_run.cost is not None else None,
+            },
+        )
+        # Also log the "executed" event on failure so that the audit trail
+        # always has an "executed" event when the run reaches a terminal
+        # state, regardless of success or failure.
+        await log_event(
+            session,
+            entity_type=ENTITY_AGENT_RUN,
+            entity_id=agent_run.id,
+            action="executed",
+            actor="system",
+            metadata={
+                "work_order_id": str(work_order.id),
+                "feature_node_id": str(work_order.feature_node_id),
+                "status": "failed",
+                "reason": state.get("error", "unknown"),
+                "duration_seconds": duration,
+                "orchestrator_model": agent_run.orchestrator_model,
+                "worker_model": agent_run.worker_model,
+                "reviewer_model": agent_run.reviewer_model,
                 "cost": str(agent_run.cost) if agent_run.cost is not None else None,
             },
         )
@@ -1371,11 +1413,12 @@ async def execute_work_order(
     # Try Temporal workflow for durability (VAL-EXEC-011, VAL-EXEC-021).
     if use_temporal:
         temporal_workflow_id = await _try_start_temporal_workflow(
-            agent_run, work_order, repo_path, actor
+            agent_run, work_order, repo_path, actor, session
         )
         if temporal_workflow_id:
             # Temporal workflow started — execution will continue asynchronously.
             # The agent_run status will be updated by the Temporal workflow.
+            # The temporal_workflow_id was committed by _try_start_temporal_workflow.
             await session.refresh(agent_run)
             return ExecutionResult(
                 agent_run=agent_run,
@@ -1395,11 +1438,14 @@ async def _try_start_temporal_workflow(
     work_order: WorkOrder,
     repo_path: str,
     actor: str,
+    session: AsyncSession,
 ) -> str | None:
     """Try to start a Temporal workflow for durable execution.
 
     Returns the workflow ID if successful, None if Temporal is not available.
-    The workflow ID is stored in agent_runs.temporal_workflow_id (VAL-EXEC-021).
+    The workflow ID is stored in agent_runs.temporal_workflow_id (VAL-EXEC-021)
+    and committed to the database before returning, so that a subsequent
+    session.refresh() does not overwrite it with NULL.
     """
     try:
         from forge.temporal.workflows import start_execution_workflow
@@ -1413,6 +1459,12 @@ async def _try_start_temporal_workflow(
 
         # Record the Temporal workflow ID (VAL-EXEC-021).
         agent_run.temporal_workflow_id = workflow_id
+
+        # Commit immediately so the workflow ID persists to the database.
+        # Without this, session.refresh() in the caller would overwrite
+        # the in-memory value with the stale DB value (NULL).
+        await session.flush()
+        await session.commit()
 
         logger.info(
             "Started Temporal workflow %s for agent_run %s",

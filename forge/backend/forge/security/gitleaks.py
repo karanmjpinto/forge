@@ -213,7 +213,7 @@ def run_gitleaks_scan(
     repo_path: str | Path,
     *,
     config_path: str | Path | None = None,
-    timeout: int = 120,
+    timeout: int = 300,
 ) -> GitleaksResult:
     """Run a gitleaks scan on the given repository directory.
 

@@ -29,7 +29,8 @@ from temporalio import activity, workflow
 from temporalio.client import Client
 from temporalio.common import RetryPolicy
 
-from forge.config import settings
+with workflow.unsafe.imports_passed_through():
+    from forge.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ async def orchestrator_activity(
 ) -> str:
     """Decompose work order into sub-tasks using qwen2.5:32b.
 
-    Returns a JSON string of the sub-tasks list.
+    Returns a JSON string containing sub_tasks and orchestrator token usage.
     """
     import json
 
@@ -149,6 +150,7 @@ async def orchestrator_activity(
         )
 
         sub_tasks = state.get("sub_tasks", [])
+        orchestrator_usage = state.get("orchestrator_token_usage", {})
 
         # Log audit event (VAL-EXEC-015, VAL-CROSS-041)
         await log_event(
@@ -165,11 +167,15 @@ async def orchestrator_activity(
                 "orchestrator_model": settings.model_orchestrator,
                 "worker_model": settings.model_worker,
                 "reviewer_model": settings.model_reviewer,
+                "token_usage": orchestrator_usage,
             },
         )
         await session.commit()
 
-        return json.dumps(sub_tasks)
+        return json.dumps({
+            "sub_tasks": sub_tasks,
+            "token_usage": orchestrator_usage,
+        })
 
 
 @activity.defn
@@ -297,21 +303,36 @@ async def reviewer_activity(
 async def produce_diff_activity(
     worker_results_json: str,
     agent_run_id: str,
+    review_result_json: str,
+    orchestrator_usage_json: str,
 ) -> dict[str, Any]:
     """Produce the final unified diff and update the agent run.
+
+    Accumulates token cost across all agent LLM calls (orchestrator +
+    workers + reviewer) and stores it in agent_runs.cost.
+    Fires the "executed" audit event on both success and failure paths.
     """
     import json
     from datetime import UTC, datetime
 
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    from forge.agents.execution import _is_trivial_diff, merge_worker_diffs
+    from forge.agents.execution import (
+        _is_trivial_diff,
+        accumulate_run_cost,
+        merge_worker_diffs,
+    )
     from forge.audit import log_event
     from forge.db import get_session_factory
     from forge.models.agent_run import AgentRun
 
     worker_results = json.loads(worker_results_json)
+    review_result = json.loads(review_result_json) if review_result_json else None
+    orchestrator_usage = json.loads(orchestrator_usage_json) if orchestrator_usage_json else None
     diff = merge_worker_diffs(worker_results)
+
+    # Accumulate token cost across all agent LLM calls
+    total_cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
 
     engine = create_async_engine(settings.database_url)
     session_factory = get_session_factory(engine)
@@ -325,6 +346,7 @@ async def produce_diff_activity(
             agent_run.status = "failed"
             agent_run.completed_at = datetime.now(UTC)
             agent_run.diff = ""
+            agent_run.cost = total_cost
 
             await log_event(
                 session,
@@ -332,7 +354,26 @@ async def produce_diff_activity(
                 entity_id=agent_run.id,
                 action="failed",
                 actor="system:reviewer",
-                metadata={"reason": "no_meaningful_changes"},
+                metadata={
+                    "reason": "no_meaningful_changes",
+                    "cost": str(total_cost),
+                },
+            )
+            # Fire "executed" event on failure too
+            await log_event(
+                session,
+                entity_type="agent_run",
+                entity_id=agent_run.id,
+                action="executed",
+                actor="system",
+                metadata={
+                    "status": "failed",
+                    "reason": "no_meaningful_changes",
+                    "orchestrator_model": agent_run.orchestrator_model,
+                    "worker_model": agent_run.worker_model,
+                    "reviewer_model": agent_run.reviewer_model,
+                    "cost": str(total_cost),
+                },
             )
             await session.commit()
 
@@ -341,6 +382,7 @@ async def produce_diff_activity(
         agent_run.diff = diff
         agent_run.status = "success"
         agent_run.completed_at = datetime.now(UTC)
+        agent_run.cost = total_cost
 
         await log_event(
             session,
@@ -354,6 +396,7 @@ async def produce_diff_activity(
                 "orchestrator_model": agent_run.orchestrator_model,
                 "worker_model": agent_run.worker_model,
                 "reviewer_model": agent_run.reviewer_model,
+                "cost": str(total_cost),
             },
         )
         await session.commit()
@@ -366,15 +409,31 @@ async def finalize_activity(
     agent_run_id: str,
     status: str,
     error: str | None,
+    worker_results_json: str,
+    review_result_json: str,
+    orchestrator_usage_json: str,
 ) -> dict[str, Any]:
-    """Finalize the agent run — update status and log audit event."""
+    """Finalize the agent run — update status, compute cost, and log audit event.
+
+    Fires the "executed" audit event on both success and failure paths.
+    Accumulates token cost from all agent LLM calls.
+    """
+    import json
     from datetime import UTC, datetime
 
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    from forge.agents.execution import accumulate_run_cost
     from forge.audit import log_event
     from forge.db import get_session_factory
     from forge.models.agent_run import AgentRun
+
+    worker_results = json.loads(worker_results_json) if worker_results_json else []
+    review_result = json.loads(review_result_json) if review_result_json else None
+    orchestrator_usage = json.loads(orchestrator_usage_json) if orchestrator_usage_json else None
+
+    # Accumulate token cost across all agent LLM calls
+    total_cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
 
     engine = create_async_engine(settings.database_url)
     session_factory = get_session_factory(engine)
@@ -387,6 +446,7 @@ async def finalize_activity(
         agent_run.status = status
         if not agent_run.completed_at:
             agent_run.completed_at = datetime.now(UTC)
+        agent_run.cost = total_cost
 
         if status == "failed":
             await log_event(
@@ -395,8 +455,27 @@ async def finalize_activity(
                 entity_id=agent_run.id,
                 action="failed",
                 actor="system",
-                metadata={"reason": error or "unknown"},
+                metadata={
+                    "reason": error or "unknown",
+                    "cost": str(total_cost),
+                },
             )
+        # Fire "executed" event on both success and failure paths
+        await log_event(
+            session,
+            entity_type="agent_run",
+            entity_id=agent_run.id,
+            action="executed",
+            actor="system",
+            metadata={
+                "status": status,
+                "reason": error or "unknown",
+                "orchestrator_model": agent_run.orchestrator_model,
+                "worker_model": agent_run.worker_model,
+                "reviewer_model": agent_run.reviewer_model,
+                "cost": str(total_cost),
+            },
+        )
         await session.commit()
 
         return {"status": status, "agent_run_id": agent_run_id}
@@ -444,19 +523,28 @@ class ExecutionWorkflow:
 
         # 2. Orchestrator
         import json
-        sub_tasks_json = await workflow.execute_activity(
+        orchestrator_result_json = await workflow.execute_activity(
             orchestrator_activity,
             args=[work_order_id, agent_run_id],
             start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
             retry_policy=DEFAULT_RETRY_POLICY,
         )
-        sub_tasks = json.loads(sub_tasks_json)
+        orchestrator_result = json.loads(orchestrator_result_json)
+        sub_tasks = orchestrator_result.get("sub_tasks", [])
+        orchestrator_usage = orchestrator_result.get("token_usage", {})
 
         if not sub_tasks:
             # No sub-tasks — fail
             await workflow.execute_activity(
                 finalize_activity,
-                args=[agent_run_id, "failed", "No sub-tasks produced by orchestrator"],
+                args=[
+                    agent_run_id,
+                    "failed",
+                    "No sub-tasks produced by orchestrator",
+                    json.dumps([]),
+                    json.dumps(None),
+                    json.dumps(orchestrator_usage),
+                ],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=DEFAULT_RETRY_POLICY,
             )
@@ -508,7 +596,14 @@ class ExecutionWorkflow:
         if not review_result.get("approve", False):
             await workflow.execute_activity(
                 finalize_activity,
-                args=[agent_run_id, "failed", "Reviewer rejected after max retries"],
+                args=[
+                    agent_run_id,
+                    "failed",
+                    "Reviewer rejected after max retries",
+                    json.dumps(worker_results),
+                    json.dumps(review_result),
+                    json.dumps(orchestrator_usage),
+                ],
                 start_to_close_timeout=timedelta(seconds=30),
                 retry_policy=DEFAULT_RETRY_POLICY,
             )
@@ -517,7 +612,12 @@ class ExecutionWorkflow:
         # 5. Produce diff
         diff_result = await workflow.execute_activity(
             produce_diff_activity,
-            args=[json.dumps(worker_results), agent_run_id],
+            args=[
+                json.dumps(worker_results),
+                agent_run_id,
+                json.dumps(review_result),
+                json.dumps(orchestrator_usage),
+            ],
             start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
             retry_policy=DEFAULT_RETRY_POLICY,
         )

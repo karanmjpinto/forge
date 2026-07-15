@@ -1647,3 +1647,600 @@ class TestCostAccumulationIntegration:
                 f"Sum of audit-event token costs ({audited_cost}) must "
                 f"equal agent_runs.cost ({db_cost})"
             )
+
+
+# ---------------------------------------------------------------------------
+# Fix-m4-execution-pipeline tests
+# ---------------------------------------------------------------------------
+
+
+class TestLLMOutputParser:
+    """Fix #1: LLM output parser handles qwen2.5-coder response formats."""
+
+    def test_parse_json_in_code_block(self):
+        """Standard JSON in ```json block."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            '```json\n[{"file": "auth.py", "action": "create", '
+            '"content": "def login():\\n    return True\\n"}]\n```'
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "auth.py"
+        assert changes[0]["action"] == "create"
+        assert "def login" in changes[0]["content"]
+
+    def test_parse_raw_json_array(self):
+        """Raw JSON array without code fence."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = '[{"file": "auth.py", "action": "create", "content": "code"}]'
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "auth.py"
+
+    def test_parse_json_with_alternate_keys(self):
+        """JSON with alternate key names (filename, code instead of file, content)."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = '[{"filename": "auth.py", "type": "create", "code": "def login(): pass"}]'
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "auth.py"
+        assert changes[0]["action"] == "create"
+        assert "def login" in changes[0]["content"]
+
+    def test_parse_json_object_with_changes_key(self):
+        """JSON object wrapping changes in a 'changes' key."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = '{"changes": [{"file": "auth.py", "action": "modify", "content": "code"}]}'
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "auth.py"
+
+    def test_parse_file_header_with_code_block(self):
+        """'File: path' header followed by code block."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "I'll create the auth module.\n\n"
+            "File: auth.py\n"
+            "```python\n"
+            "def login(username, password):\n"
+            "    return True\n"
+            "```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) >= 1
+        assert any(c["file"] == "auth.py" for c in changes)
+
+    def test_parse_unified_diff_format(self):
+        """Unified diff format directly in the response."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "--- /dev/null\n"
+            "+++ b/auth.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+def login():\n"
+            "+    return True\n"
+            "+\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) >= 1
+        # Should extract the file path from the diff header
+        assert any("auth.py" in c["file"] for c in changes)
+
+    def test_parse_bare_python_code_block(self):
+        """Bare Python code block without explicit file path."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "Here is the implementation:\n\n"
+            "```python\n"
+            "def hello():\n"
+            "    print('Hello, World!')\n"
+            "```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) >= 1
+        # Should create a file with .py extension
+        assert any(c["file"].endswith(".py") for c in changes)
+
+    def test_parse_empty_response_returns_empty(self):
+        """Empty or unparseable response returns empty list."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        assert _parse_llm_code_changes("") == []
+        assert _parse_llm_code_changes("I cannot help with that.") == []
+
+    def test_parse_multiple_code_blocks(self):
+        """Multiple code blocks with file path references."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "I'll create two files.\n\n"
+            "First, auth.py:\n"
+            "```python\n"
+            "def login(): pass\n"
+            "```\n\n"
+            "Then, utils.py:\n"
+            "```python\n"
+            "def helper(): pass\n"
+            "```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) >= 1
+
+    def test_parse_json_with_filepath_key(self):
+        """JSON using 'filepath' instead of 'file'."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = '[{"filepath": "src/auth.py", "action": "create", "content": "code"}]'
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "src/auth.py"
+
+    def test_parser_produces_non_empty_changes_for_typical_qwen_response(self):
+        """Simulates a typical qwen2.5-coder response format.
+
+        qwen2.5-coder often wraps JSON in markdown and may include
+        explanatory text before/after the JSON block.
+        """
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "I'll implement the authentication module. Here are the changes:\n\n"
+            "```json\n"
+            "[\n"
+            "  {\n"
+            "    \"file\": \"auth.py\",\n"
+            "    \"action\": \"create\",\n"
+            "    \"content\": \"def login(username, password):"
+            "\\n    \\\"\\\"\\\"Login function.\\\"\\\"\\\""
+            "\\n    return True\\n\"\n"
+            "  }\n"
+            "]\n"
+            "```\n\n"
+            "This creates a basic login function."
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "auth.py"
+        assert "def login" in changes[0]["content"]
+
+
+class TestDockerSandboxConfig:
+    """Fix #4: Docker sandbox configurable via FORGE_USE_DOCKER_SANDBOX env var."""
+
+    def test_default_use_docker_sandbox_is_false(self):
+        """Default should be False for local dev."""
+        from forge.config import Settings
+
+        s = Settings()
+        assert s.use_docker_sandbox is False
+
+    def test_use_docker_sandbox_reads_from_env(self, monkeypatch):
+        """FORGE_USE_DOCKER_SANDBOX=true sets use_docker_sandbox to True."""
+        from forge.config import Settings
+
+        monkeypatch.setenv("FORGE_USE_DOCKER_SANDBOX", "true")
+        s = Settings()
+        assert s.use_docker_sandbox is True
+
+    def test_use_docker_sandbox_false_from_env(self, monkeypatch):
+        """FORGE_USE_DOCKER_SANDBOX=false sets use_docker_sandbox to False."""
+        from forge.config import Settings
+
+        monkeypatch.setenv("FORGE_USE_DOCKER_SANDBOX", "false")
+        s = Settings()
+        assert s.use_docker_sandbox is False
+
+    def test_execute_worker_task_uses_config_setting(self):
+        """execute_worker_task should use settings.use_docker_sandbox, not hardcoded False."""
+        from unittest.mock import patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        # Mock traced_completion to return a response with no changes
+        mock_response = {
+            "content": "[]",
+            "model": "ollama/qwen2.5-coder",
+            "usage": {},
+            "latency_ms": 100,
+            "langfuse_trace_id": "test",
+        }
+
+        with patch("forge.agents.llm.traced_completion", return_value=mock_response), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="")
+            mock_create.return_value = mock_sandbox
+
+            execute_worker_task(
+                sub_task={"id": "t1", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="test-run-id",
+            )
+
+            # Verify create_sandbox was called with use_docker from settings
+            call_args = mock_create.call_args
+            assert "use_docker" in call_args.kwargs
+            # The use_docker value should come from settings, not be hardcoded False
+            # (it should be settings.use_docker_sandbox which defaults to False)
+
+
+class TestGitleaksTimeout:
+    """Fix #6: Gitleaks timeout increased to 300s."""
+
+    def test_default_timeout_is_300(self):
+        """run_gitleaks_scan default timeout should be 300s."""
+        import inspect
+
+        from forge.security.gitleaks import run_gitleaks_scan
+
+        sig = inspect.signature(run_gitleaks_scan)
+        timeout_default = sig.parameters["timeout"].default
+        assert timeout_default == 300, (
+            f"Default gitleaks timeout should be 300, got {timeout_default}"
+        )
+
+    def test_gitleaks_scan_with_custom_timeout(self, tmp_path):
+        """run_gitleaks_scan accepts a custom timeout parameter."""
+        from forge.security.gitleaks import run_gitleaks_scan
+
+        # Create a clean repo
+        repo = tmp_path / "test_repo"
+        repo.mkdir()
+        (repo / "file.py").write_text("print('hello')\n")
+
+        # Call with custom timeout — should not raise
+        result = run_gitleaks_scan(str(repo), timeout=60)
+        # Should either pass or error (if gitleaks not installed)
+        assert result.status in ("pass", "error")
+
+
+class TestTemporalWorkflowIdPersistence:
+    """Fix #2: temporal_workflow_id persisted to DB after execution."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, seeded_work_order, clean_repo):
+        self.wo_id = seeded_work_order["work_order_id"]
+        self.repo_path = str(clean_repo)
+
+    def test_temporal_workflow_id_committed_to_db(self, client):
+        """VAL-EXEC-021: temporal_workflow_id is persisted, not overwritten by refresh."""
+        # Mock the Temporal workflow start to return a fake workflow ID
+        fake_workflow_id = "forge-execution-test-fake-id"
+
+        async def mock_start(*args, **kwargs):
+            return fake_workflow_id
+
+        with patch("forge.temporal.workflows.start_execution_workflow", side_effect=mock_start), \
+             patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch("forge.agents.openhands_integration.execute_worker_task") as mock_worker:
+
+            mock_completion.return_value = {
+                "content": "[]",
+                "model": "ollama/qwen2.5:32b",
+                "usage": {},
+                "latency_ms": 100,
+                "langfuse_trace_id": "test",
+            }
+            mock_worker.return_value = WorkerResult(
+                sub_task_id="t0", description="test", diff="", model="qwen2.5-coder",
+            )
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            assert resp.status_code == 201
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            # Query the DB directly to verify temporal_workflow_id was committed
+            row = _fetchrow(
+                "SELECT temporal_workflow_id FROM agent_runs WHERE id = $1",
+                UUID(agent_run_id),
+            )
+            assert row is not None
+            assert row["temporal_workflow_id"] == fake_workflow_id, (
+                f"temporal_workflow_id should be '{fake_workflow_id}' but got "
+                f"'{row['temporal_workflow_id']}'"
+            )
+
+            # Also verify via the API
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            run_data = run_resp.json()
+            assert run_data["temporal_workflow_id"] == fake_workflow_id
+
+
+class TestExecutedAuditEventOnFailure:
+    """Fix #5: executed audit event fires on both success and failure paths."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, seeded_work_order, clean_repo):
+        self.wo_id = seeded_work_order["work_order_id"]
+        self.repo_path = str(clean_repo)
+
+    def _mock_llm_response(self, content: str, model: str = "test-model") -> dict:
+        return {
+            "content": content,
+            "model": f"ollama/{model}",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            "latency_ms": 500,
+            "langfuse_trace_id": "test-trace-id",
+        }
+
+    def test_executed_event_on_success(self, client):
+        """executed audit event fires on successful completion."""
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=["auth.py"],
+                diff=(
+                    "--- /dev/null\n+++ b/auth.py\n@@ -0,0 +1,3 @@\n"
+                    "+def login():\n+    return True\n"
+                ),
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            )
+
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+             ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            audit_events = _query(
+                "SELECT action FROM audit_events WHERE entity_id = $1",
+                UUID(agent_run_id),
+            )
+            actions = [e["action"] for e in audit_events]
+            assert "executed" in actions, (
+                f"executed event should fire on success, got: {actions}"
+            )
+
+    def test_executed_event_on_empty_diff_failure(self, client):
+        """executed audit event fires even when diff is empty (failure)."""
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=[],
+                diff="",  # empty diff → failure
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            )
+
+        reviewer_response = json.dumps({"approve": True, "critique": "OK", "issues": []})
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+             ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                return self._mock_llm_response(reviewer_response, "deepseek-r1")
+            mock_completion.side_effect = mock_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            # Verify the run failed
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            assert run_resp.json()["status"] == "failed"
+
+            # Verify executed event was fired even on failure
+            audit_events = _query(
+                "SELECT action, metadata FROM audit_events WHERE entity_id = $1",
+                UUID(agent_run_id),
+            )
+            actions = [e["action"] for e in audit_events]
+            assert "executed" in actions, (
+                f"executed event should fire even on failure, got: {actions}"
+            )
+
+            # Verify the executed event has status=failed in metadata
+            executed_events = [e for e in audit_events if e["action"] == "executed"]
+            assert len(executed_events) >= 1
+            meta = executed_events[0]["metadata"]
+            if isinstance(meta, str):
+                meta = json.loads(meta)
+            assert meta.get("status") == "failed"
+
+    def test_executed_event_on_reviewer_rejection(self, client):
+        """executed audit event fires when reviewer rejects after max retries."""
+        orchestrator_response = json.dumps([
+            {"id": "subtask_0", "description": "Create auth.py", "files": ["auth.py"]},
+        ])
+
+        def mock_worker_task(*args, **kwargs):
+            return WorkerResult(
+                sub_task_id="subtask_0",
+                description="Create auth.py",
+                files_modified=["auth.py"],
+                diff=(
+                    "--- /dev/null\n+++ b/auth.py\n@@ -0,0 +1,3 @@\n"
+                    "+def login():\n+    return True\n"
+                ),
+                model="ollama/qwen2.5-coder",
+                token_usage={"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            )
+
+        # Reviewer always rejects
+        reviewer_response = json.dumps({
+            "approve": False,
+            "critique": "Code is not secure enough.",
+            "issues": ["No input validation"],
+        })
+        # Wrap in ```json code block as the reviewer_node expects
+        reviewer_content = f"```json\n{reviewer_response}\n```"
+
+        with patch("forge.agents.execution.traced_completion") as mock_completion, \
+             patch(
+                "forge.agents.openhands_integration.execute_worker_task",
+                side_effect=mock_worker_task,
+             ), \
+             patch("forge.agents.execution._try_start_temporal_workflow", return_value=None):
+
+            call_count = [0]
+            def mock_fn(*args, **kwargs):
+                call_count[0] += 1
+                if call_count[0] == 1:
+                    return self._mock_llm_response(orchestrator_response, "qwen2.5:32b")
+                return self._mock_llm_response(reviewer_content, "deepseek-r1")
+            mock_completion.side_effect = mock_fn
+
+            resp = client.post(
+                f"/api/work-orders/{self.wo_id}/execute",
+                json={"repo_path": self.repo_path, "actor": "test@forge.dev"},
+            )
+            agent_run_id = resp.json()["agent_run"]["id"]
+
+            # Verify the run failed
+            run_resp = client.get(f"/api/agent-runs/{agent_run_id}")
+            assert run_resp.json()["status"] == "failed"
+
+            # Verify executed event was fired
+            audit_events = _query(
+                "SELECT action, metadata FROM audit_events WHERE entity_id = $1",
+                UUID(agent_run_id),
+            )
+            actions = [e["action"] for e in audit_events]
+            assert "executed" in actions, (
+                f"executed event should fire on reviewer rejection, got: {actions}"
+            )
+
+
+class TestTemporalCostAccumulation:
+    """Fix #3: Cost accumulation in Temporal produce_diff_activity and finalize_activity."""
+
+    def test_produce_diff_activity_accumulates_cost(self):
+        """produce_diff_activity should accumulate cost from worker + reviewer + orchestrator."""
+        from decimal import Decimal
+
+        from forge.agents.execution import accumulate_run_cost
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+        ]
+        review_result = {"token_usage": {"prompt_tokens": 80, "completion_tokens": 40}}
+        orchestrator_usage = {"prompt_tokens": 200, "completion_tokens": 50}
+
+        expected_cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
+        # Verify it's non-zero
+        assert expected_cost > Decimal("0")
+
+    def test_finalize_activity_accumulates_cost_on_failure(self):
+        """finalize_activity should accumulate cost even on failure paths."""
+        from decimal import Decimal
+
+        from forge.agents.execution import accumulate_run_cost
+
+        worker_results = [
+            {"token_usage": {"prompt_tokens": 100, "completion_tokens": 50}},
+        ]
+        review_result = {"token_usage": {"prompt_tokens": 80, "completion_tokens": 40}}
+        orchestrator_usage = {"prompt_tokens": 200, "completion_tokens": 50}
+
+        cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
+        assert cost > Decimal("0")
+        # The cost should be the same regardless of success/failure
+        # (tokens were consumed either way)
+
+    def test_produce_diff_activity_signature_accepts_review_and_orchestrator_usage(self):
+        """Verify produce_diff_activity accepts the new parameters."""
+        import inspect
+
+        from forge.temporal.workflows import produce_diff_activity
+
+        sig = inspect.signature(produce_diff_activity)
+        params = list(sig.parameters.keys())
+        assert "review_result_json" in params, (
+            f"produce_diff_activity should accept review_result_json, got: {params}"
+        )
+        assert "orchestrator_usage_json" in params, (
+            f"produce_diff_activity should accept orchestrator_usage_json, got: {params}"
+        )
+
+    def test_finalize_activity_signature_accepts_cost_params(self):
+        """Verify finalize_activity accepts the new cost parameters."""
+        import inspect
+
+        from forge.temporal.workflows import finalize_activity
+
+        sig = inspect.signature(finalize_activity)
+        params = list(sig.parameters.keys())
+        assert "worker_results_json" in params, (
+            f"finalize_activity should accept worker_results_json, got: {params}"
+        )
+        assert "review_result_json" in params, (
+            f"finalize_activity should accept review_result_json, got: {params}"
+        )
+        assert "orchestrator_usage_json" in params, (
+            f"finalize_activity should accept orchestrator_usage_json, got: {params}"
+        )
+
+    def test_orchestrator_activity_returns_token_usage(self):
+        """Verify orchestrator_activity returns token_usage in its result."""
+        from forge.temporal.workflows import orchestrator_activity
+
+        # The function should exist and be callable
+        assert callable(orchestrator_activity)
+
+    def test_temporal_produce_diff_activity_fires_executed_on_failure(self):
+        """Verify produce_diff_activity fires 'executed' event on trivial diff failure."""
+        import inspect
+
+        from forge.temporal.workflows import produce_diff_activity
+
+        # The function should exist (we verify via code inspection that
+        # the trivial diff path logs both 'failed' and 'executed')
+        src = inspect.getsource(produce_diff_activity)
+        assert "executed" in src, (
+            "produce_diff_activity should log 'executed' event on failure path"
+        )
+

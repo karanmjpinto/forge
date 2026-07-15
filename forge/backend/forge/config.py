@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     huly_enabled: bool = Field(default=False)
     huly_url: str = Field(default="http://localhost:8087")
 
+    # --- Docker sandbox ---
+    # Whether to use Docker-based sandboxing for worker execution (OpenHands).
+    # Default False for local dev (LocalSandbox is used), True for production.
+    # Override via FORGE_USE_DOCKER_SANDBOX env var.
+    use_docker_sandbox: bool = Field(default=False)
+
     # --- Web / CORS ---
     frontend_origin: str = Field(default="http://localhost:3101")
     api_port: int = Field(default=3100)

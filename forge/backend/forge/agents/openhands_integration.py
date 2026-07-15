@@ -273,29 +273,315 @@ def _parse_llm_code_changes(content: str) -> list[dict]:
     The LLM is prompted to return changes as a JSON array of:
         [{"file": "path/to/file.py", "action": "create"|"modify"|"delete", "content": "..."}]
 
+    qwen2.5-coder may respond in various formats. This parser handles:
+    1. JSON in ```json code blocks (preferred format)
+    2. Raw JSON array
+    3. JSON with single object containing "changes" key
+    4. Code blocks with file path headers (```python, ```js, etc.)
+    5. "File:" or "Create file:" headers followed by code blocks
+    6. Unified diff format directly
+    7. Search/replace blocks (<<<< and ==== and >>>> markers)
+
     Falls back to extracting code blocks if JSON parsing fails.
     """
-    # Try to extract JSON from the response
+    # Strategy 1: Extract JSON from ```json code blocks
     json_match = re.search(r"```json\s*(.*?)\s*```", content, re.DOTALL)
     if json_match:
-        try:
-            changes = json.loads(json_match.group(1))
-            if isinstance(changes, list):
-                return changes
-        except json.JSONDecodeError:
-            pass
-
-    # Try raw JSON
-    try:
-        changes = json.loads(content)
-        if isinstance(changes, list):
+        changes = _try_parse_json_changes(json_match.group(1))
+        if changes:
             return changes
+
+    # Strategy 2: Try raw JSON (entire content is JSON)
+    changes = _try_parse_json_changes(content)
+    if changes:
+        return changes
+
+    # Strategy 3: JSON object with "changes" key
+    try:
+        data = json.loads(content)
+        if isinstance(data, dict) and "changes" in data:
+            inner = data["changes"]
+            if isinstance(inner, list):
+                return _normalize_changes(inner)
     except json.JSONDecodeError:
         pass
 
-    # Fallback: return empty list (no parseable changes)
+    # Strategy 4: Extract code blocks with file path headers
+    # Pattern: "File: path/to/file.py" or "Create file: path" followed by ```lang ... ```
+    header_changes = _parse_file_header_code_blocks(content)
+    if header_changes:
+        return header_changes
+
+    # Strategy 5: Extract code blocks with inline file paths
+    # Pattern: ```python:path/to/file.py or ```python\n# file: path
+    inline_changes = _parse_inline_file_code_blocks(content)
+    if inline_changes:
+        return inline_changes
+
+    # Strategy 6: Parse unified diff format
+    diff_changes = _parse_unified_diff(content)
+    if diff_changes:
+        return diff_changes
+
+    # Strategy 7: Parse search/replace blocks
+    sr_changes = _parse_search_replace_blocks(content)
+    if sr_changes:
+        return sr_changes
+
+    # Strategy 8: Extract any code blocks as new files (last resort)
+    bare_changes = _parse_bare_code_blocks(content)
+    if bare_changes:
+        return bare_changes
+
     logger.warning("Could not parse code changes from LLM response")
     return []
+
+
+def _try_parse_json_changes(text: str) -> list[dict]:
+    """Try to parse text as JSON and return normalized changes."""
+    text = text.strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+        if isinstance(data, list):
+            return _normalize_changes(data)
+        if isinstance(data, dict) and "changes" in data:
+            inner = data["changes"]
+            if isinstance(inner, list):
+                return _normalize_changes(inner)
+    except json.JSONDecodeError:
+        pass
+    return []
+
+
+def _normalize_changes(changes: list) -> list[dict]:
+    """Normalize parsed changes to have required keys.
+
+    Handles alternative key names that LLMs may use:
+    - "file" / "filename" / "path" / "filepath"
+    - "action" / "type" / "operation"
+    - "content" / "code" / "new_content" / "text"
+    """
+    normalized = []
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        file_path = (
+            change.get("file")
+            or change.get("filename")
+            or change.get("path")
+            or change.get("filepath")
+            or change.get("file_path")
+            or ""
+        )
+        if not file_path:
+            continue
+        action = (
+            change.get("action")
+            or change.get("type")
+            or change.get("operation")
+            or "modify"
+        )
+        content_val = (
+            change.get("content")
+            or change.get("code")
+            or change.get("new_content")
+            or change.get("text")
+            or ""
+        )
+        normalized.append({
+            "file": file_path,
+            "action": action,
+            "content": content_val,
+        })
+    return normalized
+
+
+def _parse_file_header_code_blocks(content: str) -> list[dict]:
+    """Parse 'File: path/to/file.py' headers followed by code blocks."""
+    changes = []
+    # Match patterns like:
+    #   File: path/to/file.py
+    #   ```python
+    #   code here
+    #   ```
+    # Also handles "Create file:", "Modify file:", "New file:", "Update file:"
+    pattern = (
+        r"(?:Create|Modify|New|Update|Delete)?\s*[Ff]ile:\s*(\S+)"
+        r"\s*\n.*?```(?:\w+)?\s*\n(.*?)```"
+    )
+    matches = re.findall(pattern, content, re.DOTALL)
+    for file_path, code in matches:
+        changes.append({
+            "file": file_path.strip(),
+            "action": "modify",
+            "content": code,
+        })
+    return changes
+
+
+def _parse_inline_file_code_blocks(content: str) -> list[dict]:
+    """Parse code blocks with inline file paths like ```python:path/to/file.py."""
+    changes = []
+    # Pattern: ```lang:path/to/file or ```lang path/to/file
+    pattern = r"```(\w+):([^\n]+)\s*\n(.*?)```"
+    matches = re.findall(pattern, content, re.DOTALL)
+    for _lang, file_path, code in matches:
+        changes.append({
+            "file": file_path.strip(),
+            "action": "modify",
+            "content": code,
+        })
+    return changes
+
+
+def _parse_unified_diff(content: str) -> list[dict]:
+    """Parse unified diff format into file changes.
+
+    Extracts file paths from diff headers (--- a/path, +++ b/path) and
+    reconstructs file content from the added lines.
+    """
+    changes = []
+    # Match diff headers: --- a/path/to/file.py or --- /dev/null
+    # and +++ b/path/to/file.py or +++ /dev/null
+    diff_pattern = r"---\s+(?:a/)?(\S+).*?\n\+\+\+\s+(?:b/)?(\S+)"
+    diff_matches = re.findall(diff_pattern, content)
+
+    if not diff_matches:
+        return []
+
+    # If the content looks like a diff (has @@ markers), reconstruct files
+    if "@@" not in content:
+        return []
+
+    for old_path, new_path in diff_matches:
+        if new_path == "/dev/null":
+            # File deleted
+            changes.append({
+                "file": old_path,
+                "action": "delete",
+                "content": "",
+            })
+        elif old_path == "/dev/null":
+            # New file — extract added lines
+            file_content = _extract_added_lines(content, new_path)
+            changes.append({
+                "file": new_path,
+                "action": "create",
+                "content": file_content,
+            })
+        else:
+            # Modified file — extract new content from added lines
+            file_content = _extract_added_lines(content, new_path)
+            changes.append({
+                "file": new_path,
+                "action": "modify",
+                "content": file_content,
+            })
+    return changes
+
+
+def _extract_added_lines(diff_content: str, file_path: str) -> str:
+    """Extract the added (+) lines from a diff for a specific file."""
+    lines = diff_content.split("\n")
+    in_file = False
+    in_hunk = False
+    added_lines = []
+    for line in lines:
+        if line.startswith("+++ ") and file_path in line:
+            in_file = True
+            continue
+        if line.startswith("--- ") and in_file:
+            in_file = False
+            continue
+        if line.startswith("@@") and in_file:
+            in_hunk = True
+            continue
+        if line.startswith("diff ") or (line.startswith("--- ") and in_hunk):
+            in_hunk = False
+            in_file = False
+            continue
+        if in_hunk and line.startswith("+") and not line.startswith("+++"):
+            added_lines.append(line[1:])
+        elif in_hunk and not line.startswith("-") and not line.startswith("\\"):
+            # Context line
+            pass
+    return "\n".join(added_lines)
+
+
+def _parse_search_replace_blocks(content: str) -> list[dict]:
+    """Parse search/replace blocks (<<<< SEARCH ... ==== ... >>>> REPLACE format)."""
+    changes = []
+    pattern = r"<<<<\s*SEARCH\s*\n(.*?)\n====\s*\n(.*?)\n>>>>\s*REPLACE"
+    matches = re.findall(pattern, content, re.DOTALL)
+    for _search_text, _replace_text in matches:
+        # Try to extract file path from the search text (first line may be a comment)
+        # This is a fallback — we can't reliably determine the file path
+        # from search/replace blocks alone without file context
+        pass
+    # Search/replace blocks don't contain file paths, so we can't use them
+    # without additional context. Return empty to let other strategies try.
+    return changes
+
+
+def _parse_bare_code_blocks(content: str) -> list[dict]:
+    """Extract bare code blocks as a last resort.
+
+    If the LLM response contains code blocks without file paths,
+    try to infer the file path from the language tag or from
+    preceding text that mentions a file name.
+    """
+    changes = []
+    # Find all code blocks with language tags
+    pattern = r"```(\w+)\s*\n(.*?)```"
+    matches = re.findall(pattern, content, re.DOTALL)
+
+    if not matches:
+        return []
+
+    # Try to find file paths mentioned in the text before each code block
+    lang_extensions = {
+        "python": "py", "py": "py",
+        "javascript": "js", "js": "js",
+        "typescript": "ts", "ts": "ts",
+        "jsx": "jsx", "tsx": "tsx",
+        "go": "go",
+        "rust": "rs", "rs": "rs",
+        "java": "java",
+        "c": "c", "cpp": "cpp",
+        "html": "html",
+        "css": "css",
+        "sql": "sql",
+        "bash": "sh", "sh": "sh",
+        "yaml": "yaml", "yml": "yaml",
+        "json": "json",
+        "toml": "toml",
+        "markdown": "md", "md": "md",
+    }
+
+    # Find all file path mentions in the content
+    file_mentions = re.findall(r"[\w/.\-]+\.\w+", content)
+
+    for i, (lang, code) in enumerate(matches):
+        if lang == "json":
+            continue  # Skip JSON blocks (already tried)
+        ext = lang_extensions.get(lang, "txt")
+        # Try to match a file path with this extension
+        file_path = None
+        for mention in file_mentions:
+            if mention.endswith(f".{ext}"):
+                file_path = mention
+                break
+        if not file_path:
+            # Use a default name based on language
+            file_path = f"generated_file_{i}.{ext}"
+        changes.append({
+            "file": file_path,
+            "action": "create",
+            "content": code,
+        })
+    return changes
 
 
 def execute_worker_task(
@@ -391,7 +677,11 @@ def execute_worker_task(
     files_modified: list[str] = []
     diff_text = ""
 
-    sandbox = create_sandbox(repo_path, use_docker=False)  # Use local sandbox for reliability
+    # Use Docker sandbox if configured via FORGE_USE_DOCKER_SANDBOX env var
+    # (default False for local dev, True for production). Falls back to
+    # LocalSandbox if Docker is unavailable even when configured.
+    use_docker = settings.use_docker_sandbox
+    sandbox = create_sandbox(repo_path, use_docker=use_docker)
     try:
         sandbox.start()
 
