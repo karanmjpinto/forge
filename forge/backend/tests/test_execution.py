@@ -1811,6 +1811,292 @@ class TestLLMOutputParser:
         assert changes[0]["file"] == "auth.py"
         assert "def login" in changes[0]["content"]
 
+    def test_parse_prose_wrapped_diff_in_markdown_fence(self):
+        """Parser should extract unified diff from ```diff fences surrounded by prose."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "I'll add the hello function to main.py as requested.\n\n"
+            "```diff\n"
+            "--- /dev/null\n"
+            "+++ b/main.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def hello():\n"
+            "+    print('hello')\n"
+            "```\n\n"
+            "This adds a simple hello function."
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "main.py"
+        assert changes[0]["action"] == "create"
+        assert "def hello" in changes[0]["content"]
+
+    def test_parse_raw_unified_diff_no_prose(self):
+        """Parser should handle raw unified diff with no markdown fences or prose."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "--- /dev/null\n"
+            "+++ b/hello.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+def hello():\n"
+            "+    \"\"\"Print hello.\"\"\"\n"
+            "+    print('hello world')\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "hello.py"
+        assert changes[0]["action"] == "create"
+        assert "def hello" in changes[0]["content"]
+
+    def test_parse_prose_wrapped_python_code_block(self):
+        """Parser should extract code from prose-wrapped ```python blocks.
+
+        qwen2.5-coder typically writes:
+        "Here is the code for main.py:"
+        ```python
+        def hello(): ...
+        ```
+        """
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "I'll create the main.py file with a hello function.\n\n"
+            "Here is the code for main.py:\n\n"
+            "```python\n"
+            "def hello():\n"
+            "    print('hello')\n"
+            "```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) >= 1
+        # The file path should be inferred from the prose
+        assert any("main.py" in c["file"] for c in changes)
+        assert any("def hello" in c["content"] for c in changes)
+
+    def test_parse_diff_in_patch_fence(self):
+        """Parser should extract diff from ```patch fences."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "```patch\n"
+            "--- /dev/null\n"
+            "+++ b/utils.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def greet():\n"
+            "+    return 'hi'\n"
+            "```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "utils.py"
+        assert "def greet" in changes[0]["content"]
+
+    def test_is_unified_diff_detects_raw_diff(self):
+        """_is_unified_diff should detect raw unified diff content."""
+        from forge.agents.openhands_integration import _is_unified_diff
+
+        diff = "--- /dev/null\n+++ b/test.py\n@@ -0,0 +1,1 @@\n+print('hi')\n"
+        assert _is_unified_diff(diff) is True
+
+    def test_is_unified_diff_detects_fenced_diff(self):
+        """_is_unified_diff should detect diff inside markdown fences."""
+        from forge.agents.openhands_integration import _is_unified_diff
+
+        diff = "```diff\n--- /dev/null\n+++ b/test.py\n@@ -0,0 +1,1 @@\n+print('hi')\n```\n"
+        assert _is_unified_diff(diff) is True
+
+    def test_is_unified_diff_rejects_prose(self):
+        """_is_unified_diff should reject plain prose without diff markers."""
+        from forge.agents.openhands_integration import _is_unified_diff
+
+        assert _is_unified_diff("I cannot help with that.") is False
+        assert _is_unified_diff("") is False
+        assert _is_unified_diff("Just some text without diff markers.") is False
+
+    def test_parse_multiple_json_blocks_takes_first_valid(self):
+        """Parser should take the first valid JSON block when multiple exist."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        content = (
+            "Here is one approach:\n"
+            "```json\n[{\"file\": \"a.py\", \"action\": \"create\", \"content\": \"x=1\"}]\n```\n"
+            "And another:\n"
+            "```json\n[{\"file\": \"b.py\", \"action\": \"create\", \"content\": \"y=2\"}]\n```\n"
+        )
+        changes = _parse_llm_code_changes(content)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "a.py"
+
+
+class TestWorkerPromptAndFallback:
+    """Tests for the worker prompt restructuring and model fallback (fix-m4-worker-llm-parsing)."""
+
+    def test_worker_prompt_requests_unified_diff(self):
+        """The worker system prompt should explicitly request unified diff format with no prose."""
+        from unittest.mock import MagicMock, patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        mock_response = {
+            "content": "--- /dev/null\n+++ b/test.py\n@@ -0,0 +1,1 @@\n+print('hi')\n",
+            "model": "ollama/qwen2.5-coder",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "latency_ms": 100,
+            "langfuse_trace_id": "test",
+        }
+
+        captured_messages = []
+
+        def mock_traced_completion(messages, **kwargs):
+            captured_messages.extend(messages)
+            return mock_response
+
+        with patch("forge.agents.llm.traced_completion", side_effect=mock_traced_completion), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="some diff")
+            mock_create.return_value = mock_sandbox
+
+            execute_worker_task(
+                sub_task={"id": "t1", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="test-run-id",
+            )
+
+            # Verify the system message requests unified diff and says no prose
+            system_msg = captured_messages[0]["content"]
+            assert "unified diff" in system_msg.lower()
+            assert "ONLY" in system_msg or "only" in system_msg
+            assert "prose" in system_msg.lower() or "explanation" in system_msg.lower()
+            assert "Do NOT" in system_msg
+
+    def test_fallback_to_qwen25_32b_on_empty_parse(self):
+        """If qwen2.5-coder produces empty parsed output, retry with qwen2.5:32b."""
+        from unittest.mock import MagicMock, patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        # Primary model (qwen2.5-coder) returns prose that can't be parsed
+        primary_response = {
+            "content": "I'm sorry, I cannot help with that specific task.",
+            "model": "ollama/qwen2.5-coder",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "latency_ms": 100,
+            "langfuse_trace_id": "test-primary",
+        }
+        # Fallback model (qwen2.5:32b) returns a valid diff
+        fallback_response = {
+            "content": (
+                "--- /dev/null\n"
+                "+++ b/hello.py\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+def hello():\n"
+                "+    print('hello')\n"
+            ),
+            "model": "ollama/qwen2.5:32b",
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            "latency_ms": 200,
+            "langfuse_trace_id": "test-fallback",
+        }
+
+        call_count = {"n": 0}
+        captured_models = []
+
+        def mock_traced_completion(messages, **kwargs):
+            call_count["n"] += 1
+            captured_models.append(kwargs.get("model", ""))
+            if call_count["n"] == 1:
+                return primary_response
+            return fallback_response
+
+        with patch("forge.agents.llm.traced_completion", side_effect=mock_traced_completion), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="some diff")
+            mock_create.return_value = mock_sandbox
+
+            result = execute_worker_task(
+                sub_task={"id": "t1", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="test-run-id",
+            )
+
+            # Verify the fallback was called
+            assert call_count["n"] == 2, "Fallback model should have been called"
+            assert "qwen2.5-coder" in captured_models[0]
+            assert "qwen2.5:32b" in captured_models[1]
+            # Result should use the fallback model
+            assert "qwen2.5:32b" in result.model
+
+    def test_no_fallback_when_primary_succeeds(self):
+        """If qwen2.5-coder produces parseable output, no fallback should occur."""
+        from unittest.mock import MagicMock, patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        primary_response = {
+            "content": (
+                "--- /dev/null\n"
+                "+++ b/hello.py\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+def hello():\n"
+                "+    print('hello')\n"
+            ),
+            "model": "ollama/qwen2.5-coder",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "latency_ms": 100,
+            "langfuse_trace_id": "test-primary",
+        }
+
+        call_count = {"n": 0}
+
+        def mock_traced_completion(messages, **kwargs):
+            call_count["n"] += 1
+            return primary_response
+
+        with patch("forge.agents.llm.traced_completion", side_effect=mock_traced_completion), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="some diff")
+            mock_create.return_value = mock_sandbox
+
+            result = execute_worker_task(
+                sub_task={"id": "t1", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="test-run-id",
+            )
+
+            # Only one call (no fallback)
+            assert call_count["n"] == 1
+            assert "qwen2.5-coder" in result.model
+
+    def test_worker_model_override_param(self):
+        """execute_worker_task should accept a worker_model override parameter."""
+        import inspect
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        sig = inspect.signature(execute_worker_task)
+        assert "worker_model" in sig.parameters
+        assert sig.parameters["worker_model"].default is None
+
 
 class TestDockerSandboxConfig:
     """Fix #4: Docker sandbox configurable via FORGE_USE_DOCKER_SANDBOX env var."""
@@ -2243,4 +2529,202 @@ class TestTemporalCostAccumulation:
         assert "executed" in src, (
             "produce_diff_activity should log 'executed' event on failure path"
         )
+
+
+class TestWorkerLLMParsingEndToEnd:
+    """End-to-end tests for the worker LLM output parsing fix (fix-m4-worker-llm-parsing).
+
+    These tests verify the complete pipeline from worker prompt to diff production:
+    - Worker prompt explicitly requests unified diff format with no prose
+    - Parser extracts code changes from prose-wrapped markdown code blocks
+    - Fallback to qwen2.5:32b if qwen2.5-coder produces empty parsed output
+    - End-to-end execution with a simple task produces a real non-empty diff
+    """
+
+    def test_worker_prompt_explicitly_requests_unified_diff_no_prose(self):
+        """The worker system prompt must explicitly request unified diff and prohibit prose."""
+        from unittest.mock import MagicMock, patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        mock_response = {
+            "content": "--- /dev/null\n+++ b/t.py\n@@ -0,0 +1,1 @@\n+x=1\n",
+            "model": "ollama/qwen2.5-coder",
+            "usage": {},
+            "latency_ms": 100,
+            "langfuse_trace_id": "test",
+        }
+
+        captured = []
+
+        def mock_fn(messages, **kwargs):
+            captured.extend(messages)
+            return mock_response
+
+        with patch("forge.agents.llm.traced_completion", side_effect=mock_fn), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="diff")
+            mock_create.return_value = mock_sandbox
+
+            execute_worker_task(
+                sub_task={"id": "t", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="r",
+            )
+
+        system_msg = captured[0]["content"]
+        # Must request unified diff format
+        assert "unified diff" in system_msg.lower()
+        # Must prohibit prose/explanations
+        assert "Do NOT" in system_msg
+        assert "prose" in system_msg.lower() or "explanation" in system_msg.lower()
+        # Must specify the diff format elements
+        assert "---" in system_msg
+        assert "+++" in system_msg
+        assert "@@" in system_msg
+
+    def test_parser_extracts_from_prose_wrapped_markdown_code_blocks(self):
+        """Parser extracts code from markdown fences even when surrounded by prose."""
+        from forge.agents.openhands_integration import _parse_llm_code_changes
+
+        # Prose-wrapped diff in markdown fence
+        prose_diff = (
+            "I'll add the hello function as requested.\n\n"
+            "```diff\n"
+            "--- /dev/null\n"
+            "+++ b/hello.py\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+def hello():\n"
+            "+    \"\"\"Say hello.\"\"\"\n"
+            "+    print('hello')\n"
+            "```\n\n"
+            "This function prints a greeting."
+        )
+        changes = _parse_llm_code_changes(prose_diff)
+        assert len(changes) == 1
+        assert changes[0]["file"] == "hello.py"
+        assert "def hello" in changes[0]["content"]
+
+    def test_fallback_to_qwen25_32b_on_empty_parsed_output(self):
+        """If qwen2.5-coder produces empty parsed output, retry with qwen2.5:32b."""
+        from unittest.mock import MagicMock, patch
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        primary_response = {
+            "content": "I'm not sure how to approach this task.",
+            "model": "ollama/qwen2.5-coder",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "latency_ms": 100,
+            "langfuse_trace_id": "primary",
+        }
+        fallback_response = {
+            "content": (
+                "--- /dev/null\n+++ b/hello.py\n@@ -0,0 +1,2 @@\n"
+                "+def hello():\n+    print('hello')\n"
+            ),
+            "model": "ollama/qwen2.5:32b",
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            "latency_ms": 200,
+            "langfuse_trace_id": "fallback",
+        }
+
+        calls = []
+        def mock_fn(messages, **kwargs):
+            calls.append(kwargs.get("model", ""))
+            return primary_response if len(calls) == 1 else fallback_response
+
+        with patch("forge.agents.llm.traced_completion", side_effect=mock_fn), \
+             patch("forge.agents.openhands_integration.create_sandbox") as mock_create:
+            mock_sandbox = MagicMock()
+            mock_sandbox.workspace_path = "/tmp/test"
+            mock_sandbox.start = MagicMock()
+            mock_sandbox.cleanup = MagicMock()
+            mock_sandbox.exec_command = MagicMock(return_value=(0, "", ""))
+            mock_sandbox.get_diff = MagicMock(return_value="diff content")
+            mock_create.return_value = mock_sandbox
+
+            result = execute_worker_task(
+                sub_task={"id": "t", "description": "test", "files": ["a.py"]},
+                repo_path="/tmp",
+                agent_run_id="r",
+            )
+
+        assert len(calls) == 2
+        assert "qwen2.5-coder" in calls[0]
+        assert "qwen2.5:32b" in calls[1]
+        assert "qwen2.5:32b" in result.model
+
+    def test_end_to_end_simple_task_produces_non_empty_diff(self, tmp_path):
+        """End-to-end: execute_worker_task with a simple task produces a real diff.
+
+        Uses the real Ollama LLM to verify the full pipeline:
+        prompt → LLM call → parse → sandbox apply → git diff.
+        """
+        if not OLLAMA_AVAILABLE:
+            pytest.skip("Ollama not available")
+
+        # Create a small test repo
+        repo = tmp_path / "test_repo"
+        repo.mkdir()
+        main_py = repo / "main.py"
+        main_content = (
+            "def main():\n"
+            "    print('running')\n"
+            "\n"
+            "if __name__ == '__main__':\n"
+            "    main()\n"
+        )
+        main_py.write_text(main_content)
+        (repo / ".git").mkdir()  # Ensure git can init
+
+        from forge.agents.openhands_integration import execute_worker_task
+
+        result = execute_worker_task(
+            sub_task={
+                "id": "e2e-hello",
+                "description": "Add a hello() function to main.py that prints 'hello world'",
+                "files": ["main.py"],
+            },
+            repo_path=str(repo),
+            agent_run_id="e2e-test",
+        )
+
+        # The diff must be non-empty (VAL-EXEC-010)
+        assert result.error is None, f"Worker error: {result.error}"
+        assert len(result.diff) > 0, "Diff must be non-empty for a simple task"
+        assert "main.py" in result.files_modified or "hello" in result.diff
+
+    def test_normalize_diff_fixes_hunk_counts(self):
+        """_normalize_diff should fix incorrect hunk line counts."""
+        from forge.agents.openhands_integration import _normalize_diff
+
+        # Diff with wrong hunk counts (says -1,4 +1,5 but has 6 old and 8 new lines)
+        bad_diff = (
+            "```diff\n"
+            "--- a/main.py\n"
+            "+++ b/main.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " def main():\n"
+            "     print('running')\n"
+            " \n"
+            "+def hello():\n"
+            "+    print('hello')\n"
+            " \n"
+            " if __name__ == '__main__':\n"
+            "     main()\n"
+            "```"
+        )
+        normalized = _normalize_diff(bad_diff)
+        # Should not have the old wrong counts
+        assert "-1,4" not in normalized
+        # Should have corrected counts
+        assert "@@" in normalized
+        # Should not have markdown fences
+        assert "```" not in normalized
 
