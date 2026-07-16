@@ -305,12 +305,17 @@ async def produce_diff_activity(
     agent_run_id: str,
     review_result_json: str,
     orchestrator_usage_json: str,
+    repo_path: str,
 ) -> dict[str, Any]:
     """Produce the final unified diff and update the agent run.
 
     Accumulates token cost across all agent LLM calls (orchestrator +
     workers + reviewer) and stores it in agent_runs.cost.
     Fires the "executed" audit event on both success and failure paths.
+
+    The diff is produced by applying each worker's diff sequentially to a
+    sandbox copy of the repo and generating a single combined ``git diff``
+    from the final file state (VAL-EXEC-010, VAL-CROSS-036).
     """
     import json
     from datetime import UTC, datetime
@@ -329,7 +334,7 @@ async def produce_diff_activity(
     worker_results = json.loads(worker_results_json)
     review_result = json.loads(review_result_json) if review_result_json else None
     orchestrator_usage = json.loads(orchestrator_usage_json) if orchestrator_usage_json else None
-    diff = merge_worker_diffs(worker_results)
+    diff = merge_worker_diffs(worker_results, repo_path=repo_path)
 
     # Accumulate token cost across all agent LLM calls
     total_cost = accumulate_run_cost(worker_results, review_result, orchestrator_usage)
@@ -617,6 +622,7 @@ class ExecutionWorkflow:
                 agent_run_id,
                 json.dumps(review_result),
                 json.dumps(orchestrator_usage),
+                repo_path,
             ],
             start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
             retry_policy=DEFAULT_RETRY_POLICY,

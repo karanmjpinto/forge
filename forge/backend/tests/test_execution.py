@@ -283,6 +283,49 @@ class TestIsTrivialDiff:
         assert _is_trivial_diff(diff) is False
 
 
+# ---------------------------------------------------------------------------
+# Helpers for diff merge tests
+# ---------------------------------------------------------------------------
+
+
+def _init_git_repo(repo_path: str) -> None:
+    """Initialize a git repo with a baseline commit for diff testing."""
+    import subprocess
+
+    subprocess.run(
+        ["git", "init"], cwd=repo_path, capture_output=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@test.com"],
+        cwd=repo_path, capture_output=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=repo_path, capture_output=True, check=True,
+    )
+    subprocess.run(
+        ["git", "add", "-A"], cwd=repo_path, capture_output=True, check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "baseline", "--allow-empty"],
+        cwd=repo_path, capture_output=True, check=True,
+    )
+
+
+def _diff_applies_cleanly(diff: str, repo_path: str) -> bool:
+    """Check if a diff applies cleanly to the repo using git apply --check."""
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "apply", "--check"],
+        input=diff,
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
 class TestMergeWorkerDiffs:
     """VAL-CROSS-036: Final diff is coherent — no conflicting file changes."""
 
@@ -308,6 +351,96 @@ class TestMergeWorkerDiffs:
         result = merge_worker_diffs(wr)
         assert "+code" in result
         assert result.strip() == "--- a/f.py\n+++ b/f.py\n+code"
+
+    def test_sequential_merge_different_files(self, tmp_path):
+        """VAL-CROSS-036: Two workers touching different files produce a valid combined diff."""
+        # Create a small test repo
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "f1.py").write_text("print('hello')\n")
+        (repo / "f2.py").write_text("print('world')\n")
+        _init_git_repo(str(repo))
+
+        wr = [
+            {
+                "diff": (
+                    "--- a/f1.py\n+++ b/f1.py\n"
+                    "@@ -1,1 +1,2 @@\n print('hello')\n+print('new1')\n"
+                )
+            },
+            {
+                "diff": (
+                    "--- a/f2.py\n+++ b/f2.py\n"
+                    "@@ -1,1 +1,2 @@\n print('world')\n+print('new2')\n"
+                )
+            },
+        ]
+        result = merge_worker_diffs(wr, repo_path=str(repo))
+        assert "new1" in result
+        assert "new2" in result
+        # The merged diff should apply cleanly to the original repo
+        assert _diff_applies_cleanly(result, str(repo))
+
+    def test_sequential_merge_same_file(self, tmp_path):
+        """VAL-CROSS-036: Two workers touching the same file produce a valid combined diff.
+
+        This is the core bug fix: concatenating raw diffs for the same file
+        produces invalid hunk headers. Sequential application + git diff
+        produces a valid combined diff.
+        """
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\n")
+        _init_git_repo(str(repo))
+
+        # Worker 1 adds a multiply function
+        diff1 = (
+            "--- a/calc.py\n+++ b/calc.py\n"
+            "@@ -1,3 +1,5 @@\n"
+            " def add(a, b):\n"
+            "     return a + b\n"
+            " \n"
+            "+def multiply(a, b):\n"
+            "+    return a * b\n"
+        )
+        # Worker 2 adds a divide function (also at the end of the file)
+        diff2 = (
+            "--- a/calc.py\n+++ b/calc.py\n"
+            "@@ -1,3 +1,5 @@\n"
+            " def add(a, b):\n"
+            "     return a + b\n"
+            " \n"
+            "+def divide(a, b):\n"
+            "+    return a / b\n"
+        )
+
+        wr = [{"diff": diff1}, {"diff": diff2}]
+        result = merge_worker_diffs(wr, repo_path=str(repo))
+
+        # Both functions should be in the merged diff
+        assert "multiply" in result
+        assert "divide" in result
+        # The merged diff MUST pass git apply --check
+        assert _diff_applies_cleanly(result, str(repo)), (
+            f"Merged diff failed git apply --check:\n{result}"
+        )
+
+    def test_sequential_merge_no_repo_path_falls_back(self):
+        """When repo_path is not provided, falls back to concatenation (backward compat)."""
+        wr = [
+            {"diff": "--- a/f1.py\n+++ b/f1.py\n+code1\n"},
+            {"diff": "--- a/f2.py\n+++ b/f2.py\n+code2\n"},
+        ]
+        result = merge_worker_diffs(wr, repo_path="")
+        assert "code1" in result
+        assert "code2" in result
+
+    def test_single_diff_returned_directly(self):
+        """When only one worker has a diff, it's returned without merging."""
+        diff = "--- a/f.py\n+++ b/f.py\n@@ -1,1 +1,2 @@\n old\n+new\n"
+        wr = [{"diff": diff}]
+        result = merge_worker_diffs(wr, repo_path="/some/path")
+        assert result == diff
 
 
 class TestParseSubTasks:
@@ -336,6 +469,91 @@ class TestParseSubTasks:
         tasks = _parse_sub_tasks(content, ["a.py"])
         assert tasks[0]["id"] == "subtask_0"
         assert tasks[0]["files"] == ["a.py"]
+
+
+class TestOllamaRetryLogic:
+    """VAL-CROSS-016: Re-execution after secret removal works with Ollama retry.
+
+    When Ollama is temporarily unreachable (e.g. during model loading or
+    a brief restart), the LLM call should retry with exponential backoff
+    instead of failing immediately.
+    """
+
+    def test_connection_error_retries_then_succeeds(self):
+        """A transient connection error on the first attempt is retried and succeeds."""
+        from forge.agents.llm import traced_completion
+
+        # Create a mock response for success
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "test response"
+        mock_response.usage = MagicMock(
+            prompt_tokens=10, completion_tokens=5, total_tokens=15
+        )
+
+        call_count = {"n": 0}
+
+        def side_effect(*args, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                # First attempt: connection error
+                raise ConnectionError("Connection refused to Ollama")
+            # Second attempt: success
+            return mock_response
+
+        with patch("litellm.completion", side_effect=side_effect):
+            with patch("time.sleep"):  # Don't actually sleep in tests
+                result = traced_completion(
+                    messages=[{"role": "user", "content": "test"}],
+                    model="qwen2.5-coder",
+                    trace_name="test-retry",
+                )
+
+        assert result["content"] == "test response"
+        assert call_count["n"] == 2  # First failed, second succeeded
+
+    def test_connection_error_exhausted_retries_raises(self):
+        """When all retries are exhausted, the error is raised."""
+        from forge.agents.llm import traced_completion
+
+        call_count = {"n": 0}
+
+        def side_effect(*args, **kwargs):
+            call_count["n"] += 1
+            raise ConnectionError("Connection refused to Ollama")
+
+        with patch("litellm.completion", side_effect=side_effect):
+            with patch("time.sleep"):
+                with pytest.raises(ConnectionError, match="Connection refused"):
+                    traced_completion(
+                        messages=[{"role": "user", "content": "test"}],
+                        model="qwen2.5-coder",
+                        trace_name="test-retry-exhausted",
+                    )
+
+        # Should have tried: initial + 3 retries = 4 attempts
+        assert call_count["n"] == 4
+
+    def test_non_connection_error_not_retried(self):
+        """Non-connection errors (e.g. validation errors) are not retried."""
+        from forge.agents.llm import traced_completion
+
+        call_count = {"n": 0}
+
+        def side_effect(*args, **kwargs):
+            call_count["n"] += 1
+            raise ValueError("Invalid model name")
+
+        with patch("litellm.completion", side_effect=side_effect):
+            with patch("time.sleep"):
+                with pytest.raises(ValueError, match="Invalid model name"):
+                    traced_completion(
+                        messages=[{"role": "user", "content": "test"}],
+                        model="invalid-model",
+                        trace_name="test-no-retry",
+                    )
+
+        assert call_count["n"] == 1  # No retry
 
 
 class TestModelRouting:
@@ -2490,6 +2708,10 @@ class TestTemporalCostAccumulation:
         )
         assert "orchestrator_usage_json" in params, (
             f"produce_diff_activity should accept orchestrator_usage_json, got: {params}"
+        )
+        assert "repo_path" in params, (
+            f"produce_diff_activity should accept repo_path for sequential"
+            f" diff merge, got: {params}"
         )
 
     def test_finalize_activity_signature_accepts_cost_params(self):

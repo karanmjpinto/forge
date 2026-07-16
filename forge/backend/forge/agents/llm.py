@@ -105,33 +105,101 @@ def _do_litellm_completion(
     The ``@observe(as_type="generation")`` decorator records this as a
     Langfuse "generation" observation within the parent trace, capturing
     input (messages), output (response), model, and usage.
+
+    Includes retry logic for Ollama connection errors (VAL-CROSS-016):
+    if the Ollama server is temporarily unreachable (e.g. during model
+    loading or a brief restart), the call is retried with exponential
+    backoff up to ``LLM_MAX_RETRIES`` times.
     """
     import litellm
 
-    start = time.time()
-    response = litellm.completion(
-        model=litellm_model,
-        messages=messages,
-        api_base=settings.ollama_base_url,
-        temperature=0.3,
-        timeout=120,
-        metadata=metadata or {},
-    )
-    latency_ms = int((time.time() - start) * 1000)
-    content = response.choices[0].message.content or ""
-    usage = {}
-    if hasattr(response, "usage") and response.usage:
-        usage = {
-            "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-            "completion_tokens": getattr(response.usage, "completion_tokens", 0),
-            "total_tokens": getattr(response.usage, "total_tokens", 0),
-        }
-    return {
-        "content": content,
-        "model": litellm_model,
-        "usage": usage,
-        "latency_ms": latency_ms,
-    }
+    max_retries = 3
+    base_delay = 2  # seconds
+
+    last_error: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            start = time.time()
+            response = litellm.completion(
+                model=litellm_model,
+                messages=messages,
+                api_base=settings.ollama_base_url,
+                temperature=0.3,
+                timeout=120,
+                metadata=metadata or {},
+            )
+            latency_ms = int((time.time() - start) * 1000)
+            content = response.choices[0].message.content or ""
+            usage = {}
+            if hasattr(response, "usage") and response.usage:
+                usage = {
+                    "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
+                    "completion_tokens": getattr(response.usage, "completion_tokens", 0),
+                    "total_tokens": getattr(response.usage, "total_tokens", 0),
+                }
+            return {
+                "content": content,
+                "model": litellm_model,
+                "usage": usage,
+                "latency_ms": latency_ms,
+            }
+        except (
+            litellm.exceptions.APIConnectionError,
+            litellm.exceptions.ServiceUnavailableError,
+            litellm.exceptions.Timeout,
+            ConnectionError,
+            OSError,
+        ) as e:
+            last_error = e
+            if attempt < max_retries:
+                delay = base_delay * (2 ** attempt)
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Ollama connection error (attempt %d/%d): %s. "
+                    "Retrying in %ds...",
+                    attempt + 1,
+                    max_retries + 1,
+                    e,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+        except Exception as e:
+            # For other litellm exceptions that may wrap connection errors,
+            # check if it's a connection-related failure and retry.
+            error_str = str(e).lower()
+            connection_indicators = (
+                "connection error",
+                "connection refused",
+                "connection reset",
+                "connection aborted",
+                "failed to connect",
+                "max retries exceeded",
+                "temporary failure in name resolution",
+                "ollama",
+                "apiconnectionerror",
+            )
+            if any(ind in error_str for ind in connection_indicators) and attempt < max_retries:
+                last_error = e
+                delay = base_delay * (2 ** attempt)
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Ollama connection-related error (attempt %d/%d): %s. "
+                    "Retrying in %ds...",
+                    attempt + 1,
+                    max_retries + 1,
+                    e,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            raise
+
+    # Should not reach here, but just in case
+    raise last_error  # type: ignore[misc]
 
 
 @observe(name="forge-feature-extraction")

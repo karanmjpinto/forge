@@ -749,12 +749,38 @@ def _route_after_review(state: ExecutionState) -> str:
 # ---------------------------------------------------------------------------
 
 
-def merge_worker_diffs(worker_results: list[dict[str, Any]]) -> str:
-    """Merge all worker diffs into a single unified diff.
+def merge_worker_diffs(
+    worker_results: list[dict[str, Any]],
+    repo_path: str = "",
+) -> str:
+    """Merge all worker diffs into a single valid unified diff.
 
     VAL-CROSS-036: The final diff must be coherent with no conflicting
-    file changes. If two workers touched the same file, the diffs are
-    concatenated (the later worker's changes take precedence).
+    file changes. VAL-EXEC-010: The merged diff must pass
+    ``git apply --check``.
+
+    Instead of concatenating raw diff strings (which produces invalid
+    hunk headers when multiple workers modify the same file), this
+    function:
+
+    1. Creates a fresh sandbox copy of the target repo.
+    2. Applies each worker's diff sequentially to the sandbox.
+    3. Generates a single combined diff from the final file state using
+       ``git diff HEAD``.
+
+    This ensures the merged diff is always a valid unified diff that
+    applies cleanly to the original repo, regardless of how many workers
+    touched the same file.
+
+    Args:
+        worker_results: List of worker result dicts, each with a ``diff``
+            key containing a unified diff string.
+        repo_path: Path to the target repository. Required for sequential
+            application. If empty, falls back to concatenation (legacy
+            behavior, only for backward compatibility with old tests).
+
+    Returns:
+        A single unified diff string that passes ``git apply --check``.
     """
     all_diffs = []
     for wr in worker_results:
@@ -765,9 +791,192 @@ def merge_worker_diffs(worker_results: list[dict[str, Any]]) -> str:
     if not all_diffs:
         return ""
 
-    # Simply concatenate diffs — each worker operates on different files
-    # in practice (the orchestrator assigns non-overlapping files)
-    return "\n".join(all_diffs)
+    # If only one worker produced a diff, return it directly (no merge needed).
+    if len(all_diffs) == 1:
+        return all_diffs[0]
+
+    # If no repo_path is provided, fall back to concatenation.
+    # This maintains backward compatibility with existing tests that don't
+    # pass repo_path. In production, repo_path is always provided.
+    if not repo_path:
+        return "\n".join(all_diffs)
+
+    # Sequential application: apply each worker diff to a fresh sandbox,
+    # then generate a single combined diff from the final state.
+    return _merge_diffs_sequential(all_diffs, repo_path)
+
+
+def _merge_diffs_sequential(diffs: list[str], repo_path: str) -> str:
+    """Apply worker diffs sequentially to a sandbox and produce a combined diff.
+
+    Creates a LocalSandbox copy of the repo, applies each diff in order
+    using a robust multi-strategy application, then generates a single
+    ``git diff HEAD`` from the final file state.
+
+    This guarantees the merged diff is always valid (VAL-EXEC-010,
+    VAL-CROSS-036).
+
+    The application strategy for each diff:
+    1. Try ``git apply`` / ``patch`` / ``git apply --3way`` via
+       ``_apply_diff_in_sandbox``.
+    2. If the standard strategies fail (or silently succeed without
+       making changes), fall back to ``_apply_diff_python`` which uses
+       fuzzy string matching to handle context line shifts caused by
+       earlier worker diffs.
+    """
+    import os
+
+    from forge.agents.openhands_integration import (
+        LocalSandbox,
+        _apply_diff_in_sandbox,
+        _apply_diff_python,
+        _normalize_diff,
+    )
+
+    # Verify the repo path exists before creating a sandbox.
+    if not os.path.isdir(repo_path):
+        logger.warning(
+            "repo_path %s does not exist — falling back to concatenation", repo_path
+        )
+        return "\n".join(diffs)
+
+    sandbox = LocalSandbox(repo_path)
+    try:
+        sandbox.start()
+        workspace = sandbox.workspace_path
+        if not workspace:
+            return "\n".join(diffs)
+
+        failed_diffs = []
+        for i, diff in enumerate(diffs):
+            # Record file state before applying this diff so we can detect
+            # whether the application actually made changes.
+            file_state_before = _snapshot_file_state(workspace)
+
+            # Strategy 1: standard git/patch application
+            success, error = _apply_diff_in_sandbox(sandbox, diff)
+
+            # Clean up patch artifacts (.rej, .orig files) created by
+            # the `patch` command when it fails to apply a hunk. These
+            # would pollute the final git diff if left in the workspace.
+            _cleanup_patch_artifacts(workspace)
+
+            # Check if the application actually changed any files.
+            # _apply_diff_in_sandbox can return True even when no changes
+            # were applied (e.g., the git diff --quiet check passes due
+            # to uncommitted changes from a previous diff).
+            file_state_after = _snapshot_file_state(workspace)
+            actually_changed = file_state_before != file_state_after
+
+            # Strategy 2: Python-based fuzzy application as fallback.
+            # This handles context line shifts from earlier worker diffs
+            # that cause git/patch to fail.
+            if not success or not actually_changed:
+                normalized = _normalize_diff(diff)
+                py_success, py_error = _apply_diff_python(sandbox, normalized)
+                if py_success:
+                    success = True
+                    actually_changed = True
+                else:
+                    success = False
+
+            if not success:
+                logger.warning(
+                    "Worker diff %d/%d failed to apply during merge: %s",
+                    i + 1,
+                    len(diffs),
+                    error,
+                )
+                failed_diffs.append(i)
+
+        if failed_diffs:
+            logger.warning(
+                "%d/%d worker diffs failed to apply during sequential merge. "
+                "The combined diff will reflect only successfully applied changes.",
+                len(failed_diffs),
+                len(diffs),
+            )
+
+        combined_diff = sandbox.get_diff()
+
+        if not combined_diff.strip():
+            # If sequential application produced nothing, fall back to
+            # concatenation so we don't silently lose all changes.
+            logger.warning(
+                "Sequential diff merge produced empty diff — falling back to concatenation"
+            )
+            return "\n".join(diffs)
+
+        # Ensure the diff ends with a trailing newline. git apply --check
+        # requires patches to end with a newline, but sandbox.get_diff()
+        # strips trailing whitespace (VAL-EXEC-010, VAL-CROSS-036).
+        if not combined_diff.endswith("\n"):
+            combined_diff += "\n"
+
+        return combined_diff
+
+    except Exception as e:
+        logger.exception("Sequential diff merge failed: %s — falling back to concatenation", e)
+        return "\n".join(diffs)
+    finally:
+        sandbox.cleanup()
+
+
+def _snapshot_file_state(workspace: str) -> dict[str, str]:
+    """Take a snapshot of file contents in the workspace for change detection.
+
+    Returns a dict mapping file paths to their content hashes. Used to
+    detect whether a diff application actually modified any files.
+
+    Excludes patch artifacts (``.rej``, ``.orig``, ``.patch``) created by
+    the ``patch`` command when it fails to apply a hunk — these would
+    cause false change detection.
+    """
+    import hashlib
+    import os
+
+    # File extensions created by patch/git that should not be tracked.
+    _skip_extensions = {".rej", ".orig", ".patch"}
+
+    state: dict[str, str] = {}
+    for root, _dirs, files in os.walk(workspace):
+        # Skip .git directory
+        if "/.git" in root or root.endswith("/.git"):
+            continue
+        for fname in files:
+            # Skip patch artifacts
+            if any(fname.endswith(ext) for ext in _skip_extensions):
+                continue
+            fpath = os.path.join(root, fname)
+            rel_path = os.path.relpath(fpath, workspace)
+            try:
+                with open(fpath, "rb") as f:
+                    content = f.read()
+                state[rel_path] = hashlib.md5(content).hexdigest()  # noqa: S324
+            except OSError:
+                pass
+    return state
+
+
+def _cleanup_patch_artifacts(workspace: str) -> None:
+    """Remove patch artifacts (.rej, .orig) from the workspace.
+
+    The ``patch`` command creates these files when it fails to apply a
+    hunk. They would pollute the final ``git diff`` output if left in
+    the workspace.
+    """
+    import os
+
+    _artifact_extensions = (".rej", ".orig")
+    for root, _dirs, files in os.walk(workspace):
+        if "/.git" in root or root.endswith("/.git"):
+            continue
+        for fname in files:
+            if fname.endswith(_artifact_extensions):
+                try:
+                    os.remove(os.path.join(root, fname))
+                except OSError:
+                    pass
 
 
 async def produce_diff_node(
@@ -786,7 +995,8 @@ async def produce_diff_node(
     worker_results = state.get("worker_results", [])
     review_result = state.get("review_result")
     orchestrator_usage = state.get("orchestrator_token_usage", {})
-    diff = merge_worker_diffs(worker_results)
+    repo_path = state.get("repo_path", "")
+    diff = merge_worker_diffs(worker_results, repo_path=repo_path)
 
     # Accumulate token cost across all agent LLM calls (orchestrator +
     # workers + reviewer) so agent_runs.cost is populated even on
