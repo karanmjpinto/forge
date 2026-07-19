@@ -1383,11 +1383,32 @@ async def run_execution_graph(
     await session.flush()
     await session.commit()
     await session.refresh(agent_run)
+
+    # --- 6. Auto-trigger validation after successful agent run ---
+    # VAL-VALIDATE-016: Validation runs automatically after agent run
+    # completes successfully.
+    # VAL-VALIDATE-017: Validation is skipped for failed/blocked runs.
+    if agent_run.status == "success" and agent_run.diff:
+        try:
+            from forge.agents.validation import run_validation_pipeline
+            review_result = state.get("review_result")
+            await run_validation_pipeline(
+                session=session,
+                agent_run=agent_run,
+                work_order=work_order,
+                repo_path=repo_path,
+                is_web_app=False,  # Default; can be overridden via API trigger
+                feedback_depth=0,
+                review_result=review_result if isinstance(review_result, dict) else None,
+            )
+        except Exception as e:
+            logger.warning(
+                "Auto-validation failed for agent_run %s: %s",
+                agent_run.id,
+                e,
+            )
+
     return ExecutionResult(agent_run=agent_run)
-
-
-# ---------------------------------------------------------------------------
-# LangGraph graph builder
 # ---------------------------------------------------------------------------
 
 

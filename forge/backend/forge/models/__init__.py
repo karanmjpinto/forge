@@ -8,6 +8,7 @@ from forge.models.code_chunk import CodeChunk
 from forge.models.feature_node import FeatureNode
 from forge.models.requirement import Requirement
 from forge.models.task_tracking import TaskTracking
+from forge.models.validation_result import ValidationResult
 from forge.models.work_order import WorkOrder
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "FeatureNode",
     "Requirement",
     "TaskTracking",
+    "ValidationResult",
     "WorkOrder",
 ]

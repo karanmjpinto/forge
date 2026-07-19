@@ -628,6 +628,29 @@ class ExecutionWorkflow:
             retry_policy=DEFAULT_RETRY_POLICY,
         )
 
+        # 6. Auto-trigger validation after successful agent run
+        # VAL-VALIDATE-016: Validation runs automatically after success.
+        # VAL-VALIDATE-025: Validation pipeline is durable via Temporal.
+        if diff_result.get("status") == "success" and diff_result.get("diff"):
+            try:
+                validation_result = await workflow.execute_child_workflow(
+                    ValidationWorkflow.run,
+                    args=[
+                        agent_run_id,
+                        work_order_id,
+                        repo_path,
+                        diff_result["diff"],
+                        False,  # is_web_app
+                        0,  # feedback_depth
+                        json.dumps(review_result),
+                        None,  # app_url
+                    ],
+                    id=f"forge-validation-{agent_run_id}",
+                )
+                logger.info("Validation completed: %s", validation_result)
+            except Exception as e:
+                logger.warning("Validation workflow failed: %s", e)
+
         return diff_result
 
 
@@ -656,6 +679,382 @@ async def start_execution_workflow(
     await client.start_workflow(
         ExecutionWorkflow.run,
         args=[work_order_id, repo_path, agent_run_id, actor],
+        id=workflow_id,
+        task_queue="forge-execution",
+    )
+
+    return workflow_id
+
+
+# ---------------------------------------------------------------------------
+# M5: Validation pipeline activities (VAL-VALIDATE-025)
+# ---------------------------------------------------------------------------
+
+
+@activity.defn
+async def apply_diff_activity(
+    diff: str,
+    repo_path: str,
+) -> dict[str, Any]:
+    """Apply agent diff to a clean checkout (VAL-VALIDATE-018).
+
+    Returns the checkout path and whether application succeeded.
+    """
+    from forge.agents.validation import apply_diff_to_clean_checkout
+
+    checkout_path, success, error = apply_diff_to_clean_checkout(diff, repo_path)
+    return {
+        "checkout_path": checkout_path,
+        "success": success,
+        "error": error,
+    }
+
+
+@activity.defn
+async def run_tests_activity(checkout_path: str) -> str:
+    """Run unit/integration tests (VAL-VALIDATE-001)."""
+    import json as _json
+
+    from forge.agents.validation import run_tests
+
+    result = run_tests(checkout_path)
+    return _json.dumps(result.to_dict())
+
+
+@activity.defn
+async def run_lint_activity(checkout_path: str, modified_files: list[str]) -> str:
+    """Run lint + typecheck (VAL-VALIDATE-002)."""
+    import json as _json
+
+    from forge.agents.validation import run_lint_typecheck
+
+    result = run_lint_typecheck(checkout_path, modified_files)
+    return _json.dumps(result.to_dict())
+
+
+@activity.defn
+async def run_sast_activity(
+    checkout_path: str,
+    modified_files: list[str],
+    review_result_json: str,
+) -> str:
+    """Run SAST scanners (VAL-VALIDATE-003/004/006).
+
+    SAST is authoritative over the LLM reviewer for security.
+    """
+    import json as _json
+
+    from forge.agents.validation import run_sast
+
+    review_result = _json.loads(review_result_json) if review_result_json else None
+    result = run_sast(checkout_path, modified_files, review_result)
+    return _json.dumps(result.to_dict())
+
+
+@activity.defn
+async def run_qa_activity(
+    checkout_path: str,
+    is_web_app: bool,
+    app_url: str | None,
+) -> str:
+    """Run Playwright QA (VAL-VALIDATE-007/008/028)."""
+    import json as _json
+
+    from forge.agents.validation import run_playwright_qa
+
+    result = run_playwright_qa(checkout_path, is_web_app, app_url)
+    return _json.dumps(result.to_dict())
+
+
+@activity.defn
+async def finalize_validation_activity(
+    agent_run_id: str,
+    work_order_id: str,
+    test_results_json: str,
+    lint_results_json: str,
+    sast_results_json: str,
+    qa_results_json: str,
+    modified_files: list[str],
+    repo_path: str,
+    feedback_depth: int,
+    review_result_json: str,
+    is_web_app: bool,
+) -> dict[str, Any]:
+    """Finalize validation: determine pass/fail, create follow-up WO, persist results.
+
+    VAL-VALIDATE-009 through VAL-VALIDATE-012: failures create follow-up WO.
+    VAL-VALIDATE-015: all-pass = no follow-up.
+    VAL-VALIDATE-021: feedback loop converges with max depth escalation.
+    """
+    import json as _json
+    from uuid import UUID
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from forge.agents.validation import (
+        MAX_FEEDBACK_DEPTH,
+        VALIDATOR_ACTOR,
+        ValidationOutcome,
+        create_follow_up_work_order,
+    )
+    from forge.audit import log_event
+    from forge.db import get_session_factory
+    from forge.models.agent_run import AgentRun
+    from forge.models.validation_result import ValidationResult
+    from forge.models.work_order import WorkOrder
+
+    test_results = _json.loads(test_results_json)
+    lint_results = _json.loads(lint_results_json)
+    sast_results = _json.loads(sast_results_json)
+    qa_results = _json.loads(qa_results_json)
+    review_result = _json.loads(review_result_json) if review_result_json else None
+
+    # Determine overall status
+    overall_fail = (
+        test_results.get("status") == "fail" or
+        lint_results.get("status") == "fail" or
+        sast_results.get("status") == "fail" or
+        qa_results.get("status") == "fail"
+    )
+    overall_status = "fail" if overall_fail else "pass"
+
+    engine = create_async_engine(settings.database_url)
+    session_factory = get_session_factory(engine)
+
+    async with session_factory() as session:
+        agent_run = await session.get(AgentRun, UUID(agent_run_id))
+        work_order = await session.get(WorkOrder, UUID(work_order_id))
+
+        if agent_run is None or work_order is None:
+            raise ValueError("agent_run or work_order not found")
+
+        outcome = ValidationOutcome(
+            status=overall_status,
+            test_results=test_results,
+            sast_results=sast_results,
+            qa_findings=qa_results,
+            scanned_files=modified_files,
+            diff_applied=True,
+            review_result=review_result,
+        )
+
+        follow_up_id = None
+
+        if overall_status == "fail":
+            if feedback_depth >= MAX_FEEDBACK_DEPTH:
+                # Escalate (VAL-VALIDATE-021)
+                outcome.escalated = True
+                await log_event(
+                    session,
+                    entity_type="agent_run",
+                    entity_id=agent_run.id,
+                    action="escalated",
+                    actor=VALIDATOR_ACTOR,
+                    metadata={
+                        "feedback_depth": feedback_depth,
+                        "max_depth": MAX_FEEDBACK_DEPTH,
+                        "reason": "Max feedback depth exceeded",
+                        "feature_node_id": str(work_order.feature_node_id),
+                    },
+                )
+            else:
+                # Create follow-up WO (VAL-VALIDATE-009/010/011)
+                if sast_results.get("status") == "fail":
+                    follow_up = await create_follow_up_work_order(
+                        session, work_order, outcome, "sast", sast_results.get("details", {})
+                    )
+                elif test_results.get("status") == "fail":
+                    follow_up = await create_follow_up_work_order(
+                        session, work_order, outcome, "test", test_results.get("details", {})
+                    )
+                elif lint_results.get("status") == "fail":
+                    follow_up = await create_follow_up_work_order(
+                        session, work_order, outcome, "lint", lint_results.get("details", {})
+                    )
+                elif qa_results.get("status") == "fail":
+                    follow_up = await create_follow_up_work_order(
+                        session, work_order, outcome, "qa", qa_results.get("details", {})
+                    )
+                else:
+                    follow_up = None
+
+                if follow_up:
+                    follow_up_id = follow_up.id
+                    outcome.follow_up_work_order_id = follow_up_id
+
+        # Persist validation result
+        vr = ValidationResult(
+            agent_run_id=agent_run.id,
+            test_results=test_results,
+            sast_results=sast_results,
+            qa_findings=qa_results,
+            status=overall_status,
+            follow_up_work_order_id=follow_up_id,
+        )
+        session.add(vr)
+        await session.flush()
+
+        await log_event(
+            session,
+            entity_type="validation_result",
+            entity_id=vr.id,
+            action="validated",
+            actor=VALIDATOR_ACTOR,
+            metadata={
+                "agent_run_id": str(agent_run.id),
+                "status": overall_status,
+                "follow_up_work_order_id": str(follow_up_id) if follow_up_id else None,
+                "feedback_depth": feedback_depth,
+                "escalated": outcome.escalated,
+                "test_status": test_results.get("status"),
+                "sast_status": sast_results.get("status"),
+                "qa_status": qa_results.get("status"),
+            },
+        )
+        await session.commit()
+
+        return {
+            "status": overall_status,
+            "validation_result_id": str(vr.id),
+            "follow_up_work_order_id": str(follow_up_id) if follow_up_id else None,
+            "escalated": outcome.escalated,
+        }
+
+
+@workflow.defn
+class ValidationWorkflow:
+    """Temporal workflow for durable validation (VAL-VALIDATE-025).
+
+    The validation pipeline runs as a Temporal workflow so that if the
+    Forge Worker crashes during validation, the pipeline resumes from
+    the last completed activity.
+
+    Workflow:
+    1. Apply diff to clean checkout
+    2. Run tests
+    3. Run lint + typecheck
+    4. Run SAST (Bandit + ESLint security)
+    5. Run Playwright QA
+    6. Finalize (determine pass/fail, create follow-up WO, persist)
+    """
+
+    @workflow.run
+    async def run(
+        self,
+        agent_run_id: str,
+        work_order_id: str,
+        repo_path: str,
+        diff: str,
+        is_web_app: bool,
+        feedback_depth: int,
+        review_result_json: str,
+        app_url: str | None = None,
+    ) -> dict[str, Any]:
+        import json
+
+        # 1. Parse modified files from diff
+        from forge.agents.validation import parse_modified_files
+
+        # parse_modified_files is a pure function — safe to call in workflow
+        modified_files = parse_modified_files(diff)
+
+        # 2. Apply diff to clean checkout
+        apply_result = await workflow.execute_activity(
+            apply_diff_activity,
+            args=[diff, repo_path],
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+
+        if not apply_result["success"]:
+            # Diff application failed — finalize as fail
+            return await workflow.execute_activity(
+                finalize_validation_activity,
+                args=[
+                    agent_run_id, work_order_id,
+                    json.dumps({"status": "error", "error": apply_result.get("error")}),
+                    json.dumps({"status": "skipped"}),
+                    json.dumps({"status": "skipped", "findings": []}),
+                    json.dumps({"status": "skipped"}),
+                    modified_files, repo_path, feedback_depth,
+                    review_result_json, is_web_app,
+                ],
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=DEFAULT_RETRY_POLICY,
+            )
+
+        checkout_path = apply_result["checkout_path"]
+
+        # 3. Run tests, lint, SAST (can be parallel)
+        test_coro = workflow.execute_activity(
+            run_tests_activity,
+            args=[checkout_path],
+            start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+        lint_coro = workflow.execute_activity(
+            run_lint_activity,
+            args=[checkout_path, modified_files],
+            start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+        sast_coro = workflow.execute_activity(
+            run_sast_activity,
+            args=[checkout_path, modified_files, review_result_json],
+            start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+
+        test_json, lint_json, sast_json = await asyncio.gather(
+            test_coro, lint_coro, sast_coro
+        )
+
+        # 4. Run QA (after tests, since QA may need the app running)
+        qa_json = await workflow.execute_activity(
+            run_qa_activity,
+            args=[checkout_path, is_web_app, app_url],
+            start_to_close_timeout=ACTIVITY_START_TO_CLOSE,
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+
+        # 5. Finalize
+        result = await workflow.execute_activity(
+            finalize_validation_activity,
+            args=[
+                agent_run_id, work_order_id,
+                test_json, lint_json, sast_json, qa_json,
+                modified_files, repo_path, feedback_depth,
+                review_result_json, is_web_app,
+            ],
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=DEFAULT_RETRY_POLICY,
+        )
+
+        return result
+
+
+async def start_validation_workflow(
+    agent_run_id: str,
+    work_order_id: str,
+    repo_path: str,
+    diff: str,
+    is_web_app: bool = False,
+    feedback_depth: int = 0,
+    review_result_json: str = "null",
+    app_url: str | None = None,
+) -> str:
+    """Start a Temporal validation workflow.
+
+    Returns the Temporal workflow ID (VAL-VALIDATE-025).
+    """
+    client = await Client.connect(settings.temporal_address)
+
+    workflow_id = f"forge-validation-{agent_run_id}"
+
+    await client.start_workflow(
+        ValidationWorkflow.run,
+        args=[agent_run_id, work_order_id, repo_path, diff, is_web_app,
+              feedback_depth, review_result_json, app_url],
         id=workflow_id,
         task_queue="forge-execution",
     )

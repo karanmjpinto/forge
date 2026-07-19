@@ -27,11 +27,18 @@ from temporalio.worker import Worker
 from forge.config import settings
 from forge.temporal.workflows import (
     ExecutionWorkflow,
+    ValidationWorkflow,
+    apply_diff_activity,
     finalize_activity,
+    finalize_validation_activity,
     gitleaks_preflight_activity,
     orchestrator_activity,
     produce_diff_activity,
     reviewer_activity,
+    run_lint_activity,
+    run_qa_activity,
+    run_sast_activity,
+    run_tests_activity,
     worker_activity,
 )
 
@@ -53,7 +60,7 @@ async def main() -> None:
     worker = Worker(
         client,
         task_queue=TASK_QUEUE,
-        workflows=[ExecutionWorkflow],
+        workflows=[ExecutionWorkflow, ValidationWorkflow],
         activities=[
             gitleaks_preflight_activity,
             orchestrator_activity,
@@ -61,6 +68,13 @@ async def main() -> None:
             reviewer_activity,
             produce_diff_activity,
             finalize_activity,
+            # M5 validation activities (VAL-VALIDATE-025)
+            apply_diff_activity,
+            run_tests_activity,
+            run_lint_activity,
+            run_sast_activity,
+            run_qa_activity,
+            finalize_validation_activity,
         ],
     )
 

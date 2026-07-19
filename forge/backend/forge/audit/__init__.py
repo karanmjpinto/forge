@@ -34,6 +34,8 @@ ACTION_STARTED = "started"
 ACTION_BLOCKED = "blocked"
 ACTION_GITLEAKS_PASSED = "gitleaks_passed"
 ACTION_FAILED = "failed"
+ACTION_VALIDATED = "validated"
+ACTION_ESCALATED = "escalated"
 
 
 async def log_event(
