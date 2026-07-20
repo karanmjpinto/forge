@@ -36,6 +36,10 @@ ACTION_GITLEAKS_PASSED = "gitleaks_passed"
 ACTION_FAILED = "failed"
 ACTION_VALIDATED = "validated"
 ACTION_ESCALATED = "escalated"
+ACTION_MERGED = "merged"
+ACTION_GATE_APPROVED = "gate_approved"
+ACTION_GATE_REJECTED = "gate_rejected"
+ACTION_GATE_CONFIG_UPDATED = "gate_config_updated"
 
 
 async def log_event(

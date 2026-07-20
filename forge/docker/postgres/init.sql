@@ -70,9 +70,17 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     gitleaks_status TEXT,          -- pass, fail, not_run
     started_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ,
+    -- M6 governance: commit hash for reverse trace (VAL-GOV-003, VAL-CROSS-023)
+    commit_hash TEXT,              -- git commit hash when the diff is merged
+    merged_at TIMESTAMPTZ,         -- when the merge event occurred
+    merged_by TEXT,                -- actor who merged (human email or "system")
     CONSTRAINT agent_runs_status_check
         CHECK (status IN ('pending', 'running', 'success', 'failed', 'blocked'))
 );
+
+-- Index for reverse trace by commit hash (VAL-GOV-003, VAL-CROSS-023)
+CREATE INDEX IF NOT EXISTS agent_runs_commit_hash_idx
+    ON agent_runs (commit_hash) WHERE commit_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS validation_results (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -109,6 +117,33 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
 CREATE INDEX IF NOT EXISTS audit_events_entity_idx
     ON audit_events (entity_type, entity_id);
+
+-- M6 governance: GIN index for querying audit_events.metadata JSONB by
+-- commit_hash (VAL-GOV-006, VAL-CROSS-023). Allows fast lookup of audit
+-- events whose metadata contains a specific commit_hash key/value.
+CREATE INDEX IF NOT EXISTS audit_events_metadata_gin_idx
+    ON audit_events USING gin (metadata jsonb_path_ops);
+
+-- ---------------------------------------------------------------------------
+-- M6 Governance: Approval gates (VAL-GOV-007)
+-- Configurable human sign-off requirement before Work Orders execute
+-- against protected branches (e.g. main). Single-row-per-branch config.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS approval_gates (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    branch TEXT NOT NULL UNIQUE,             -- e.g. "main", "release/*"
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    require_sign_off BOOLEAN NOT NULL DEFAULT TRUE,
+    -- Who last approved/modified the gate config (for audit)
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Seed a default gate for "main" (VAL-GOV-007)
+INSERT INTO approval_gates (branch, enabled, require_sign_off, updated_by)
+VALUES ('main', true, true, 'system')
+ON CONFLICT (branch) DO NOTHING;
 
 -- ---------------------------------------------------------------------------
 -- Codebase indexing (pgvector)
@@ -191,7 +226,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     agent_runs,
     validation_results,
     code_chunks,
-    task_tracking
+    task_tracking,
+    approval_gates
 TO forge_app;
 
 -- Append-only on the audit log: no UPDATE, no DELETE.

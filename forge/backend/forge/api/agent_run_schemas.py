@@ -28,6 +28,10 @@ class AgentRunOut(BaseModel):
     gitleaks_status: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    # M6 governance: merge tracking for reverse trace (VAL-GOV-003).
+    commit_hash: str | None = None
+    merged_at: datetime | None = None
+    merged_by: str | None = None
 
 
 class AgentRunListItem(BaseModel):
@@ -41,6 +45,8 @@ class AgentRunListItem(BaseModel):
     gitleaks_status: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    commit_hash: str | None = None
+    merged_at: datetime | None = None
 
 
 class ExecuteRequest(BaseModel):

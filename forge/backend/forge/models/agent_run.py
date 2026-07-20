@@ -58,3 +58,10 @@ class AgentRun(Base):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # M6 governance: commit hash for reverse trace (VAL-GOV-003, VAL-CROSS-023).
+    # Populated when the agent run's diff is merged into the target repo.
+    commit_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    merged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    merged_by: Mapped[str | None] = mapped_column(Text, nullable=True)

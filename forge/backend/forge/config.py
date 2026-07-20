@@ -28,10 +28,24 @@ class Settings(BaseSettings):
     db_port: int = Field(default=5433)
     db_name: str = Field(default="forge")
 
+    # Superuser credentials for idempotent schema migrations (DDL).
+    # forge_app is NOSUPERUSER and cannot CREATE TABLE / ALTER TABLE,
+    # so the migration runner connects as the admin role to apply
+    # incremental schema changes (M6 governance additions).
+    db_admin_user: str = Field(default="forge")
+    db_admin_password: str = Field(default="forge")
+
     @property
     def database_url(self) -> str:
         return (
             f"postgresql+asyncpg://{self.db_user}:{self.db_password}"
+            f"@{self.db_host}:{self.db_port}/{self.db_name}"
+        )
+
+    @property
+    def database_admin_url(self) -> str:
+        return (
+            f"postgresql+asyncpg://{self.db_admin_user}:{self.db_admin_password}"
             f"@{self.db_host}:{self.db_port}/{self.db_name}"
         )
 

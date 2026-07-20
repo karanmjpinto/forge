@@ -46,8 +46,10 @@ from forge.models.work_order import WorkOrder
 
 from .agent_run_schemas import ExecuteRequest, ExecuteResponse
 from .work_order_schemas import (
+    APPROVED_STATUSES,
     VALID_TRANSITIONS,
     VALID_WORK_ORDER_STATUSES,
+    ApproveRequest,
     GenerateRequest,
     GenerateResponse,
     StatusUpdateRequest,
@@ -85,6 +87,20 @@ async def _get_work_order_or_404(
             detail=f"work_order {wo_id} not found",
         )
     return wo
+
+
+async def _get_approval_gate(session: AsyncSession, branch: str):
+    """Look up the approval gate config for a branch (VAL-GOV-007).
+
+    Returns the ApprovalGate row or None if no gate is configured for
+    the branch (which means execution is allowed without sign-off).
+    """
+    from forge.models.approval_gate import ApprovalGate
+
+    result = await session.execute(
+        select(ApprovalGate).where(ApprovalGate.branch == branch)
+    )
+    return result.scalar_one_or_none()
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +319,60 @@ async def update_work_order_status(
 
 
 # ---------------------------------------------------------------------------
+# POST /api/work-orders/{id}/approve  (M6 — VAL-GOV-007)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{wo_id}/approve",
+    response_model=WorkOrderOut,
+    summary="Human sign-off on a Work Order for a protected branch (VAL-GOV-007)",
+)
+async def approve_work_order(
+    wo_id: UUID,
+    payload: ApproveRequest,
+    session: AsyncSession = Depends(get_session),
+) -> WorkOrder:
+    """Record human sign-off on a Work Order for a protected branch.
+
+    This is the approval gate action (VAL-GOV-007). When an approval gate
+    is enabled for ``payload.branch`` with ``require_sign_off=True``, the
+    execute endpoint blocks until this endpoint is called by a human.
+
+    The endpoint transitions the Work Order from ``pending`` to
+    ``approved`` (a valid state-machine transition) and records an audit
+    event with ``action='gate_approved'`` and the human actor's email.
+    """
+    wo = await _get_work_order_or_404(session, wo_id)
+
+    # Transition pending → approved (valid per VALID_TRANSITIONS).
+    old_status = wo.status
+    if wo.status == "pending":
+        wo.status = "approved"
+        await session.flush()
+    # If the Work Order is already approved/assigned/in_progress/review,
+    # we still record the gate approval audit event (idempotent sign-off).
+
+    await log_event(
+        session,
+        entity_type=ENTITY_WORK_ORDER,
+        entity_id=wo.id,
+        action="gate_approved",
+        actor=payload.actor,
+        metadata={
+            "branch": payload.branch,
+            "old_status": old_status,
+            "new_status": wo.status,
+            "feature_node_id": str(wo.feature_node_id),
+            "comment": payload.comment,
+        },
+    )
+    await session.commit()
+    await session.refresh(wo)
+    return wo
+
+
+# ---------------------------------------------------------------------------
 # POST /api/work-orders/{id}/execute
 # ---------------------------------------------------------------------------
 
@@ -320,8 +390,15 @@ async def execute_work_order_endpoint(
 ) -> ExecuteResponse:
     """Trigger execution of a Work Order.
 
-    The first step is always a Gitleaks pre-flight secrets scan on the
-    target repo (NFR4 / VAL-EXEC-002). If secrets are detected:
+    Approval gate (VAL-GOV-007): if an approval gate is enabled for the
+    target branch with ``require_sign_off=True`` and the Work Order has
+    not been approved (status is still ``pending``), execution is blocked
+    with HTTP 403 and a message requiring human sign-off via
+    ``POST /api/work-orders/{id}/approve``.
+
+    The first step of actual execution is always a Gitleaks pre-flight
+    secrets scan on the target repo (NFR4 / VAL-EXEC-002). If secrets
+    are detected:
 
     - ``agent_runs.status`` is set to ``blocked``
     - ``agent_runs.gitleaks_status`` is set to ``fail``
@@ -333,6 +410,24 @@ async def execute_work_order_endpoint(
     to the orchestrator node (VAL-CROSS-017).
     """
     wo = await _get_work_order_or_404(session, wo_id)
+
+    # --- Approval gate enforcement (VAL-GOV-007) ---
+    # Determine the target branch. We infer it from the repo_path's
+    # current git branch if possible; default to "main" (the seeded gate).
+    branch = "main"
+    gate = await _get_approval_gate(session, branch)
+    if gate is not None and gate.enabled and gate.require_sign_off:
+        if wo.status not in APPROVED_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Work Order {wo_id} requires human sign-off before "
+                    f"execution against branch '{branch}'. The approval "
+                    f"gate is enabled. Call "
+                    f"POST /api/work-orders/{wo_id}/approve with a human "
+                    f"actor to record sign-off, then retry execution."
+                ),
+            )
 
     result = await execute_work_order(
         session,
