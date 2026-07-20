@@ -293,6 +293,11 @@ def seeded_work_order():
     )
     for row in agent_run_ids:
         _su_exec("DELETE FROM audit_events WHERE entity_id = $1", row["id"])
+        # M5 added validation_results with FK to agent_runs; clean up first.
+        _su_exec(
+            "DELETE FROM validation_results WHERE agent_run_id = $1",
+            row["id"],
+        )
     _execute("DELETE FROM agent_runs WHERE work_order_id = $1", wo_id)
 
     all_wo_ids = _query(
