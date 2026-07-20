@@ -246,6 +246,91 @@ export interface AgentRunListItem {
 }
 
 // ---------------------------------------------------------------------------
+// Validation Results (Validator / Feedback Loop — M5)
+// ---------------------------------------------------------------------------
+
+/**Overall validation status: pass means every phase passed (or was
+ * gracefully skipped); fail means at least one phase failed. Individual
+ * phase statuses additionally use "skipped" and "error".*/
+export type ValidationStatus = "pass" | "fail";
+
+/**Phase status stored inside ``test_results`` / ``sast_results`` /
+ * ``qa_findings`` JSONB blobs. Older validation rows persisted a minimal
+ * shape ({status, error?} or {status, findings:[]}); newer rows use the
+ * full ``PhaseResult.to_dict()`` shape with timestamps, duration, and a
+ * nested ``details`` object. The UI normalises both shapes via helpers
+ * in ``src/lib/validation.ts``.*/
+export type ValidationPhaseStatus =
+  | "pass"
+  | "fail"
+  | "skipped"
+  | "error";
+
+/**A single SAST finding (Bandit, ESLint security, or LLM reviewer
+ * provenance). Shape mirrors the dict emitted by
+ * ``forge/agents/validation.py`` `run_bandit_sast`` /
+ * `run_eslint_security_sast`` / LLM reviewer aggregation.*/
+export interface SastFinding {
+  scanner?: string;
+  source?: string;
+  rule_id?: string;
+  cwe?: string | null;
+  severity?: string; // "high" | "medium" | "low" (free-form for safety)
+  confidence?: string; // "high" | "medium" | "low"
+  file?: string;
+  line?: number;
+  message?: string;
+  [key: string]: unknown;
+}
+
+/**A single QA scenario result from Playwright.*/
+export interface QaScenario {
+  scenario?: string;
+  status?: "pass" | "fail" | string;
+  steps?: Array<Record<string, unknown>>;
+  error?: string | null;
+  /**Optional screenshot path or base64 data URL. Populated when
+   * Playwright captures a screenshot on failure (VAL-VALIDATE-024).*/
+  screenshot?: string | null;
+  [key: string]: unknown;
+}
+
+/**A single test failure entry.*/
+export interface TestFailure {
+  name?: string;
+  test_name?: string;
+  error?: string;
+  message?: string;
+  stack_trace?: string;
+  [key: string]: unknown;
+}
+
+/**The persisted Validation Result entity (GET /api/validation-results/{id}).
+ *
+ * The ``test_results`` / ``sast_results`` / ``qa_findings`` fields are
+ * JSONB blobs with two historical shapes — see ``ValidationPhaseStatus``
+ * docstring. The UI normalises via helpers in ``src/lib/validation.ts``.*/
+export interface ValidationResult {
+  id: string;
+  agent_run_id: string;
+  test_results: Record<string, unknown> | null;
+  sast_results: Record<string, unknown> | null;
+  qa_findings: Record<string, unknown> | null;
+  status: ValidationStatus;
+  follow_up_work_order_id: string | null;
+  created_at: string;
+}
+
+/**Compact list item (GET /api/validation-results).*/
+export interface ValidationResultListItem {
+  id: string;
+  agent_run_id: string;
+  status: ValidationStatus;
+  follow_up_work_order_id: string | null;
+  created_at: string;
+}
+
+// ---------------------------------------------------------------------------
 // Audit Events (read-only query surface)
 // ---------------------------------------------------------------------------
 

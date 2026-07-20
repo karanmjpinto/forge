@@ -21,6 +21,8 @@ import type {
   TaskTrackingCounts,
   TaskTrackingEntry,
   TaskTrackingEntityType,
+  ValidationResult,
+  ValidationResultListItem,
   WorkOrder,
   WorkOrderListItem,
 } from "./types";
@@ -285,4 +287,35 @@ export async function listAuditEvents(params: {
   if (params.offset) url.searchParams.set("offset", String(params.offset));
   const res = await fetch(url.toString(), { cache: "no-store" });
   return handle<AuditEvent[]>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Validation Results (Validator / Feedback Loop — M5)
+// ---------------------------------------------------------------------------
+
+/**List Validation Results, optionally filtered by agent_run_id or
+ * status (VAL-VALIDATE-022). Ordered by created_at descending.*/
+export async function listValidationResults(params: {
+  agentRunId?: string;
+  status?: string;
+} = {}): Promise<ValidationResultListItem[]> {
+  const url = new URL(`${API_BASE}/api/validation-results`);
+  if (params.agentRunId)
+    url.searchParams.set("agent_run_id", params.agentRunId);
+  if (params.status) url.searchParams.set("status", params.status);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<ValidationResultListItem[]>(res);
+}
+
+/**Retrieve a single Validation Result with full details
+ * (VAL-VALIDATE-013/014/023/024). Includes ``test_results``,
+ * ``sast_results``, ``qa_findings``, ``status``, and
+ * ``follow_up_work_order_id``.*/
+export async function getValidationResult(
+  id: string,
+): Promise<ValidationResult> {
+  const res = await fetch(`${API_BASE}/api/validation-results/${id}`, {
+    cache: "no-store",
+  });
+  return handle<ValidationResult>(res);
 }
