@@ -633,6 +633,17 @@ class ExecutionWorkflow:
         # VAL-VALIDATE-025: Validation pipeline is durable via Temporal.
         if diff_result.get("status") == "success" and diff_result.get("diff"):
             try:
+                # Fix #3: Compute feedback_depth from prior validation_results
+                # for the same feature_node_id so the MAX_FEEDBACK_DEPTH=3
+                # escalation branch (VAL-VALIDATE-021) is exercised instead
+                # of dead code (was hard-coded to 0).
+                feedback_depth = await workflow.execute_activity(
+                    count_prior_validation_results_activity,
+                    args=[work_order_id],
+                    start_to_close_timeout=timedelta(seconds=15),
+                    retry_policy=DEFAULT_RETRY_POLICY,
+                )
+
                 validation_result = await workflow.execute_child_workflow(
                     ValidationWorkflow.run,
                     args=[
@@ -641,7 +652,7 @@ class ExecutionWorkflow:
                         repo_path,
                         diff_result["diff"],
                         False,  # is_web_app
-                        0,  # feedback_depth
+                        feedback_depth,  # populated from prior validation_results
                         json.dumps(review_result),
                         None,  # app_url
                     ],
@@ -689,6 +700,36 @@ async def start_execution_workflow(
 # ---------------------------------------------------------------------------
 # M5: Validation pipeline activities (VAL-VALIDATE-025)
 # ---------------------------------------------------------------------------
+
+
+@activity.defn
+async def count_prior_validation_results_activity(
+    work_order_id: str,
+) -> int:
+    """Count prior validation_results for the same feature_node_id.
+
+    Fix #3: Used to populate ``feedback_depth`` before auto-triggering the
+    validation child workflow, so the MAX_FEEDBACK_DEPTH=3 escalation
+    branch (VAL-VALIDATE-021) is exercised instead of dead code.
+    """
+    from uuid import UUID
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from forge.agents.validation import count_prior_validation_results
+    from forge.db import get_session_factory
+    from forge.models.work_order import WorkOrder
+
+    engine = create_async_engine(settings.database_url)
+    session_factory = get_session_factory(engine)
+
+    async with session_factory() as session:
+        work_order = await session.get(WorkOrder, UUID(work_order_id))
+        if work_order is None:
+            return 0
+        return await count_prior_validation_results(
+            session, work_order.feature_node_id
+        )
 
 
 @activity.defn

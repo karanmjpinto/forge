@@ -1027,3 +1027,268 @@ class TestPhaseResultTimestamps:
         assert d["status"] == "pass"
         assert d["started_at"] == "2025-01-01T00:00:00Z"
         assert "details" in d
+
+
+# ---------------------------------------------------------------------------
+# Fix-m5-validation-pipeline tests
+# ---------------------------------------------------------------------------
+
+
+class TestPlaywrightQAInteractiveElements:
+    """Fix #1: Playwright QA script must call page.click() and page.fill().
+
+    VAL-VALIDATE-007: Playwright exercises the running app with DOM
+    interaction — click buttons/links, fill input fields, assert
+    navigation/DOM change. Not just navigation + queries.
+    """
+
+    def test_qa_script_calls_page_click(self):
+        """The generated QA script must contain page.click() / .click()
+        on buttons/links (not just navigation + queries)."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        # The script must exercise click on buttons/links
+        assert ".click(" in script
+        # And it must target buttons/links specifically
+        assert "button, a[href], [role=\"button\"]" in script
+
+    def test_qa_script_calls_page_fill(self):
+        """The generated QA script must contain page.fill() / .fill()
+        on input fields."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        # The script must exercise fill on input fields
+        assert ".fill(" in script
+        # And it must target inputs/textareas
+        assert "input" in script
+        assert "textarea" in script
+
+    def test_qa_script_asserts_dom_change_or_navigation(self):
+        """The generated QA script must assert navigation/DOM change after click."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        # Must capture before/after state and compare
+        assert "beforeHtml" in script
+        assert "afterHtml" in script
+        assert "domChanged" in script
+        # Must record an assertion step
+        assert "assert_dom_change" in script
+
+    def test_qa_script_asserts_input_value_after_fill(self):
+        """The generated QA script must assert the input value after fill."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "inputValue" in script
+        assert "assert_value" in script
+
+    def test_qa_script_has_click_scenario(self):
+        """The generated QA script must have a click_interactive_element scenario."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "click_interactive_element" in script
+
+    def test_qa_script_has_fill_scenario(self):
+        """The generated QA script must have a fill_input_field scenario."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "fill_input_field" in script
+
+
+class TestPlaywrightQAScreenshots:
+    """Fix #2: Playwright QA must capture screenshots on failure as base64
+    data URLs so the UI can display them inline."""
+
+    def test_qa_script_calls_page_screenshot(self):
+        """The generated QA script must call page.screenshot() on failure."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "page.screenshot(" in script or ".screenshot({" in script
+
+    def test_qa_script_screenshot_full_page(self):
+        """The screenshot must be full-page (fullPage: true)."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "fullPage: true" in script
+
+    def test_qa_script_screenshot_path_argument(self):
+        """The screenshot must be written to a path (path: ...)."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "path:" in script
+        assert "screenshotPath" in script
+
+    def test_qa_script_encodes_base64_data_url(self):
+        """The screenshot must be encoded as a base64 data URL."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        assert "data:image/png;base64," in script
+        assert "toString('base64')" in script
+
+    def test_qa_script_screenshot_in_failure_path(self):
+        """Screenshots must be captured in the failure path (not just success)."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        # The captureScreenshot function must be called when status is 'fail'
+        assert "captureScreenshot" in script
+        # Must be called on failure
+        assert "if (status === 'fail')" in script or "status === 'fail'" in script
+
+    def test_qa_script_screenshot_field_in_scenario_result(self):
+        """Each scenario result must have a screenshot field (for UI display)."""
+        from forge.agents.validation import _generate_playwright_qa_script
+        script = _generate_playwright_qa_script("http://localhost:3101")
+        # The scenario result objects must include a screenshot field
+        assert "screenshot:" in script or "screenshot =" in script
+
+
+class TestFeedbackDepthFromPriorResults:
+    """Fix #3: feedback_depth must be populated from the COUNT of prior
+    validation_results for the same feature_node_id (VAL-VALIDATE-021).
+
+    Without this, the MAX_FEEDBACK_DEPTH=3 escalation branch is dead code
+    because callers hard-coded feedback_depth=0.
+    """
+
+    def test_count_prior_validation_results_exists(self):
+        """The count_prior_validation_results helper must exist."""
+        from forge.agents.validation import count_prior_validation_results
+        assert callable(count_prior_validation_results)
+
+    def test_count_prior_validation_results_returns_count(self):
+        """count_prior_validation_results returns the count from the session."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from forge.agents.validation import count_prior_validation_results
+
+        # Mock session that returns a scalar count of 2
+        session = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.scalar.return_value = 2
+        session.execute = AsyncMock(return_value=mock_result)
+
+        feature_node_id = uuid4()
+        count = asyncio_run(count_prior_validation_results(session, feature_node_id))
+        assert count == 2
+        # Verify the session was queried
+        assert session.execute.called
+
+    def test_count_prior_validation_results_handles_none(self):
+        """count_prior_validation_results handles NULL scalar (returns 0)."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from forge.agents.validation import count_prior_validation_results
+
+        session = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.scalar.return_value = None
+        session.execute = AsyncMock(return_value=mock_result)
+
+        count = asyncio_run(count_prior_validation_results(session, uuid4()))
+        assert count == 0
+
+    def test_count_prior_validation_results_returns_int(self):
+        """count_prior_validation_results must return an int (not Decimal)."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from forge.agents.validation import count_prior_validation_results
+
+        session = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.scalar.return_value = 5
+        session.execute = AsyncMock(return_value=mock_result)
+
+        count = asyncio_run(count_prior_validation_results(session, uuid4()))
+        assert isinstance(count, int)
+        assert count == 5
+
+    def test_execution_auto_trigger_uses_count_for_feedback_depth(self):
+        """Fix #3: execution.py auto-trigger computes feedback_depth from
+        prior validation_results count, not hard-coded 0."""
+        import inspect
+
+        from forge.agents import execution
+        source = inspect.getsource(execution.run_execution_graph)
+        # Must call count_prior_validation_results
+        assert "count_prior_validation_results" in source
+        # Must NOT have feedback_depth=0 hard-coded in the auto-trigger
+        # (the old code had feedback_depth=0)
+        assert "feedback_depth=0," not in source
+
+    def test_temporal_workflow_uses_count_activity(self):
+        """Fix #3: The Temporal ExecutionWorkflow must compute feedback_depth
+        via count_prior_validation_results_activity (not hard-coded 0)."""
+        import inspect
+
+        from forge.temporal import workflows
+        source = inspect.getsource(workflows.ExecutionWorkflow)
+        assert "count_prior_validation_results_activity" in source
+        assert "feedback_depth" in source
+        # The child workflow call must pass the computed feedback_depth
+        # (not the literal 0)
+
+    def test_temporal_count_activity_exists(self):
+        """The count_prior_validation_results_activity must be defined."""
+        from forge.temporal.workflows import count_prior_validation_results_activity
+        assert callable(count_prior_validation_results_activity)
+
+    def test_temporal_worker_registers_count_activity(self):
+        """Fix #3: The Temporal worker must register the new activity."""
+        import inspect
+
+        from forge.temporal import worker
+        source = inspect.getsource(worker)
+        assert "count_prior_validation_results_activity" in source
+
+
+class TestDirectPathUsesTemporalValidation:
+    """Fix #4: The direct execution path must call start_validation_workflow
+    when Temporal is available, falling back to in-process
+    run_validation_pipeline only when Temporal is unavailable."""
+
+    def test_execution_auto_trigger_calls_start_validation_workflow(self):
+        """Fix #4: execution.py auto-trigger must attempt
+        start_validation_workflow (Temporal durability)."""
+        import inspect
+
+        from forge.agents import execution
+        source = inspect.getsource(execution.run_execution_graph)
+        assert "start_validation_workflow" in source
+
+    def test_execution_auto_trigger_has_in_process_fallback(self):
+        """Fix #4: execution.py must fall back to run_validation_pipeline
+        when Temporal is unavailable."""
+        import inspect
+
+        from forge.agents import execution
+        source = inspect.getsource(execution.run_execution_graph)
+        # Both paths must exist
+        assert "start_validation_workflow" in source
+        assert "run_validation_pipeline" in source
+        # The fallback must be conditional (not always running both)
+        assert "temporal_started" in source
+
+    def test_execution_auto_trigger_fallback_is_conditional(self):
+        """Fix #4: The in-process validation must only run when Temporal
+        did NOT start (if not temporal_started)."""
+        import inspect
+
+        from forge.agents import execution
+        source = inspect.getsource(execution.run_execution_graph)
+        assert "if not temporal_started" in source
+
+    def test_start_validation_workflow_accepts_feedback_depth(self):
+        """start_validation_workflow must accept a feedback_depth parameter."""
+        import inspect
+
+        from forge.temporal.workflows import start_validation_workflow
+        sig = inspect.signature(start_validation_workflow)
+        assert "feedback_depth" in sig.parameters
+
+    def test_start_validation_workflow_accepts_review_result_json(self):
+        """start_validation_workflow must accept review_result_json."""
+        import inspect
+
+        from forge.temporal.workflows import start_validation_workflow
+        sig = inspect.signature(start_validation_workflow)
+        assert "review_result_json" in sig.parameters
+

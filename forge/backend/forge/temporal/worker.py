@@ -29,6 +29,7 @@ from forge.temporal.workflows import (
     ExecutionWorkflow,
     ValidationWorkflow,
     apply_diff_activity,
+    count_prior_validation_results_activity,
     finalize_activity,
     finalize_validation_activity,
     gitleaks_preflight_activity,
@@ -75,6 +76,8 @@ async def main() -> None:
             run_sast_activity,
             run_qa_activity,
             finalize_validation_activity,
+            # Feedback-depth computation (Fix #3, VAL-VALIDATE-021)
+            count_prior_validation_results_activity,
         ],
     )
 

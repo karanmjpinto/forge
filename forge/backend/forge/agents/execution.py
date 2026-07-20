@@ -1390,17 +1390,75 @@ async def run_execution_graph(
     # VAL-VALIDATE-017: Validation is skipped for failed/blocked runs.
     if agent_run.status == "success" and agent_run.diff:
         try:
-            from forge.agents.validation import run_validation_pipeline
-            review_result = state.get("review_result")
-            await run_validation_pipeline(
-                session=session,
-                agent_run=agent_run,
-                work_order=work_order,
-                repo_path=repo_path,
-                is_web_app=False,  # Default; can be overridden via API trigger
-                feedback_depth=0,
-                review_result=review_result if isinstance(review_result, dict) else None,
+            import json as _json
+
+            from forge.agents.validation import (
+                count_prior_validation_results,
+                run_validation_pipeline,
             )
+
+            review_result = state.get("review_result")
+            review_result_dict = (
+                review_result if isinstance(review_result, dict) else None
+            )
+
+            # Fix #3: Populate feedback_depth from the COUNT of prior
+            # validation_results for the same feature_node_id, so the
+            # MAX_FEEDBACK_DEPTH=3 escalation branch is exercised instead
+            # of dead code (VAL-VALIDATE-021).
+            feedback_depth = await count_prior_validation_results(
+                session, work_order.feature_node_id
+            )
+
+            # Fix #4: The direct execution path should use the Temporal
+            # validation workflow when Temporal is available (durability,
+            # VAL-VALIDATE-025), falling back to in-process validation
+            # only when Temporal is unavailable.
+            temporal_started = False
+            try:
+                from forge.temporal.workflows import start_validation_workflow
+
+                review_result_json = (
+                    _json.dumps(review_result_dict)
+                    if review_result_dict is not None
+                    else "null"
+                )
+                await start_validation_workflow(
+                    agent_run_id=str(agent_run.id),
+                    work_order_id=str(work_order.id),
+                    repo_path=repo_path,
+                    diff=agent_run.diff,
+                    is_web_app=False,  # Default; can be overridden via API
+                    feedback_depth=feedback_depth,
+                    review_result_json=review_result_json,
+                    app_url=None,
+                )
+                temporal_started = True
+                logger.info(
+                    "Started Temporal validation workflow for agent_run %s "
+                    "(feedback_depth=%s)",
+                    agent_run.id,
+                    feedback_depth,
+                )
+            except Exception as temporal_err:
+                # Temporal unavailable — fall back to in-process validation.
+                logger.warning(
+                    "Temporal validation workflow unavailable for agent_run "
+                    "%s (falling back to in-process): %s",
+                    agent_run.id,
+                    temporal_err,
+                )
+
+            if not temporal_started:
+                await run_validation_pipeline(
+                    session=session,
+                    agent_run=agent_run,
+                    work_order=work_order,
+                    repo_path=repo_path,
+                    is_web_app=False,  # Default; can be overridden via API trigger
+                    feedback_depth=feedback_depth,
+                    review_result=review_result_dict,
+                )
         except Exception as e:
             logger.warning(
                 "Auto-validation failed for agent_run %s: %s",
