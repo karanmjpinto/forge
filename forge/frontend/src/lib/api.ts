@@ -7,6 +7,8 @@ configured on the backend to allow the frontend origin (port 3101).
 import type {
   AgentRun,
   AgentRunListItem,
+  ApprovalGate,
+  ApprovalGateUpsert,
   ApprovalRequest,
   ApprovalResponse,
   AuditEvent,
@@ -21,9 +23,11 @@ import type {
   TaskTrackingCounts,
   TaskTrackingEntry,
   TaskTrackingEntityType,
+  TraceResponse,
   ValidationResult,
   ValidationResultListItem,
   WorkOrder,
+  WorkOrderApproveInput,
   WorkOrderListItem,
 } from "./types";
 
@@ -318,4 +322,110 @@ export async function getValidationResult(
     cache: "no-store",
   });
   return handle<ValidationResult>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Trace queries (M6 — Governance & Audit, VAL-GOV-001/002/003)
+// ---------------------------------------------------------------------------
+
+/**Full lineage from a Requirement (PRD) to validation results
+ * (VAL-GOV-002). Returns Requirement → FeatureNodes → WorkOrders →
+ * AgentRuns → ValidationResults plus audit events per hop.*/
+export async function getTraceFromRequirement(
+  requirementId: string,
+): Promise<TraceResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/trace/from-requirement/${requirementId}`,
+    { cache: "no-store" },
+  );
+  return handle<TraceResponse>(res);
+}
+
+/**Reverse trace: AgentRun → WorkOrder → FeatureNode → Requirement
+ * (VAL-GOV-001). Answers "which PRD requirement caused this?" in one
+ * query.*/
+export async function getTraceFromAgentRun(
+  agentRunId: string,
+): Promise<TraceResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/trace/from-agent-run/${agentRunId}`,
+    { cache: "no-store" },
+  );
+  return handle<TraceResponse>(res);
+}
+
+/**Reverse trace by commit hash (VAL-GOV-003). Returns 404 for an
+ * unknown commit hash.*/
+export async function getTraceByCommitHash(
+  commitHash: string,
+): Promise<TraceResponse> {
+  const url = new URL(`${API_BASE}/api/trace`);
+  url.searchParams.set("commit_hash", commitHash);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  return handle<TraceResponse>(res);
+}
+
+// ---------------------------------------------------------------------------
+// Approval Gates (M6 — VAL-GOV-007/008)
+// ---------------------------------------------------------------------------
+
+/**List all approval gate configurations (VAL-GOV-007).*/
+export async function listApprovalGates(): Promise<ApprovalGate[]> {
+  const res = await fetch(`${API_BASE}/api/settings/approval-gates`, {
+    cache: "no-store",
+  });
+  return handle<ApprovalGate[]>(res);
+}
+
+/**Upsert an approval gate config for a branch (VAL-GOV-007). Creates
+ * the gate if it does not exist; updates it otherwise. The change is
+ * recorded as an audit event (action='gate_config_updated').*/
+export async function upsertApprovalGate(
+  branch: string,
+  payload: ApprovalGateUpsert,
+): Promise<ApprovalGate> {
+  const res = await fetch(
+    `${API_BASE}/api/settings/approval-gates/${encodeURIComponent(branch)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return handle<ApprovalGate>(res);
+}
+
+/**Record human sign-off on a Work Order for a protected branch
+ * (VAL-GOV-007). Transitions the Work Order pending → approved and
+ * records an audit event with action='gate_approved'.*/
+export async function approveWorkOrder(
+  workOrderId: string,
+  payload: WorkOrderApproveInput,
+): Promise<WorkOrder> {
+  const res = await fetch(`${API_BASE}/api/work-orders/${workOrderId}/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handle<WorkOrder>(res);
+}
+
+/**Reject a pending Work Order by transitioning it to ``failed``
+ * (VAL-GOV-008). Records an audit event with action='status_changed'.
+ * Used by the approval gate UI's reject button — there is no dedicated
+ * /reject endpoint, so we use the validated status transition
+ * pending → failed via PATCH /api/work-orders/{id}/status.*/
+export async function rejectWorkOrder(
+  workOrderId: string,
+  actor: string,
+): Promise<WorkOrder> {
+  const res = await fetch(
+    `${API_BASE}/api/work-orders/${workOrderId}/status`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "failed", actor }),
+    },
+  );
+  return handle<WorkOrder>(res);
 }

@@ -52,7 +52,9 @@ export default function Home() {
               <p className="mt-1 text-sm text-neutral-500">
                 {section.href === "/requirements"
                   ? "Create and manage PRDs."
-                  : "Not yet implemented — placeholder."}
+                  : section.href === "/audit"
+                    ? "Traceability, approval gates, scanner provenance."
+                    : "Not yet implemented — placeholder."}
               </p>
             </Link>
           ))}

@@ -343,3 +343,120 @@ export interface AuditEvent {
   metadata: Record<string, unknown> | null;
   created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Trace API (M6 — Governance & Audit, VAL-GOV-001/002/003)
+// ---------------------------------------------------------------------------
+
+export interface RequirementTraceOut {
+  id: string;
+  title: string;
+  content: string;
+  status: string;
+  version: number;
+  author: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeatureNodeTraceOut {
+  id: string;
+  requirement_id: string;
+  parent_id: string | null;
+  name: string;
+  description: string;
+  status: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+}
+
+export interface WorkOrderTraceOut {
+  id: string;
+  feature_node_id: string;
+  title: string;
+  status: string;
+  created_at: string;
+}
+
+export interface AgentRunTraceOut {
+  id: string;
+  work_order_id: string;
+  status: string;
+  gitleaks_status: string | null;
+  cost: number | null;
+  duration_seconds: number | null;
+  temporal_workflow_id: string | null;
+  diff: string | null;
+  commit_hash: string | null;
+  merged_at: string | null;
+  merged_by: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface ValidationResultTraceOut {
+  id: string;
+  agent_run_id: string;
+  status: string;
+  follow_up_work_order_id: string | null;
+  test_results: Record<string, unknown> | null;
+  sast_results: Record<string, unknown> | null;
+  qa_findings: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface AuditEventTraceOut {
+  id: number;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  actor: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface TraceHopAuditEvents {
+  entity_type: string;
+  entity_id: string;
+  events: AuditEventTraceOut[];
+}
+
+export interface TraceResponse {
+  requirement: RequirementTraceOut;
+  feature_nodes: FeatureNodeTraceOut[];
+  work_orders: WorkOrderTraceOut[];
+  agent_runs: AgentRunTraceOut[];
+  validation_results: ValidationResultTraceOut[];
+  audit_events: TraceHopAuditEvents[];
+  commit_hash: string | null;
+  agent_run_id: string | null;
+  requirement_id: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Approval Gates (M6 — VAL-GOV-007/008)
+// ---------------------------------------------------------------------------
+
+export interface ApprovalGate {
+  id: string;
+  branch: string;
+  enabled: boolean;
+  require_sign_off: boolean;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApprovalGateUpsert {
+  enabled: boolean;
+  require_sign_off: boolean;
+  updated_by: string;
+}
+
+/** POST /api/work-orders/{id}/approve body (VAL-GOV-007).*/
+export interface WorkOrderApproveInput {
+  actor: string;
+  branch?: string;
+  comment?: string | null;
+}
