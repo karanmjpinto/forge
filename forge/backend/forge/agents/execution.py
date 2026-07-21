@@ -85,8 +85,15 @@ MAX_REVIEWER_RETRIES = 3
 # (VAL-EXEC-015). The rates are nominal — the key invariant is that the
 # same ``compute_token_cost`` function is applied to the same
 # ``token_usage`` dicts that are persisted in audit events.
-PROMPT_TOKEN_COST = Decimal("0.000001")  # $0.001 per 1K prompt tokens
-COMPLETION_TOKEN_COST = Decimal("0.000002")  # $0.002 per 1K completion tokens
+#
+# The canonical rates live in ``forge.agents.llm`` (where the LLM call
+# happens and where the cost is pushed to Langfuse). Importing them here
+# ensures ``agent_runs.cost`` and the Langfuse trace cost use the same
+# source of truth (VAL-GOV-009).
+from forge.agents.llm import (  # noqa: E402 — re-export for backward compat
+    COMPLETION_TOKEN_COST,
+    PROMPT_TOKEN_COST,
+)
 
 
 def compute_token_cost(usage: dict[str, Any] | None) -> Decimal:

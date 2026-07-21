@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
@@ -31,6 +32,43 @@ from langfuse import Langfuse, observe
 from llama_index.llms.litellm import LiteLLM
 
 from forge.config import settings
+
+# ---------------------------------------------------------------------------
+# Token cost model (canonical source of truth)
+# ---------------------------------------------------------------------------
+# Nominal per-token cost rates (USD) for local Ollama models. Ollama runs
+# locally at no marginal API cost, but a deterministic synthetic cost is
+# recorded for audit/benchmark purposes so that ``agent_runs.cost`` is
+# non-null on success and the cost pushed to Langfuse traces is consistent
+# with the cost persisted in Forge Postgres (VAL-GOV-009).
+#
+# These rates are the single source of truth — ``forge.agents.execution``
+# imports them so ``compute_token_cost`` (used to compute ``agent_runs.cost``)
+# and the cost pushed to Langfuse generation observations use identical
+# rates. The rates are nominal; the key invariant is that the same
+# ``PROMPT_TOKEN_COST`` / ``COMPLETION_TOKEN_COST`` values are applied in
+# both places.
+PROMPT_TOKEN_COST = Decimal("0.000001")  # $0.001 per 1K prompt tokens
+COMPLETION_TOKEN_COST = Decimal("0.000002")  # $0.002 per 1K completion tokens
+
+
+def compute_call_cost(usage: dict[str, Any] | None) -> Decimal:
+    """Compute the USD cost of a single LLM call from its token-usage dict.
+
+    Uses the same rates as ``forge.agents.execution.compute_token_cost`` —
+    in fact ``execution.compute_token_cost`` is the same function backed by
+    the same constants (imported from this module). This guarantees that the
+    cost pushed to Langfuse (via ``update_current_generation``) is
+    consistent with ``agent_runs.cost`` in Forge Postgres (VAL-GOV-009).
+    """
+    if not usage:
+        return Decimal("0")
+    prompt = int(usage.get("prompt_tokens", 0) or 0)
+    completion = int(usage.get("completion_tokens", 0) or 0)
+    return (
+        Decimal(prompt) * PROMPT_TOKEN_COST
+        + Decimal(completion) * COMPLETION_TOKEN_COST
+    )
 
 # ---------------------------------------------------------------------------
 # Configure Langfuse environment for the default client.
@@ -137,11 +175,59 @@ def _do_litellm_completion(
                     "completion_tokens": getattr(response.usage, "completion_tokens", 0),
                     "total_tokens": getattr(response.usage, "total_tokens", 0),
                 }
+
+            # Compute the USD cost of this call using the same rates as
+            # ``forge.agents.execution.compute_token_cost`` (VAL-GOV-009).
+            input_cost = (
+                Decimal(usage.get("prompt_tokens", 0) or 0) * PROMPT_TOKEN_COST
+            )
+            output_cost = (
+                Decimal(usage.get("completion_tokens", 0) or 0)
+                * COMPLETION_TOKEN_COST
+            )
+            total_cost = input_cost + output_cost
+
+            # Push usage + cost to the Langfuse generation observation
+            # (VAL-GOV-009). Langfuse v4's ``update_current_generation``
+            # accepts ``usage_details`` (token counts) and ``cost_details``
+            # (USD amounts) as separate dicts. The ``@observe(as_type=
+            # "generation")`` decorator on this function opened the current
+            # generation span, so this updates it in-place.
+            try:
+                lf = get_langfuse_client()
+                lf.update_current_generation(
+                    usage_details={
+                        "input": int(usage.get("prompt_tokens", 0) or 0),
+                        "output": int(usage.get("completion_tokens", 0) or 0),
+                        "total": int(usage.get("total_tokens", 0) or 0),
+                        "inputCost": float(input_cost),
+                        "outputCost": float(output_cost),
+                        "totalCost": float(total_cost),
+                    },
+                    cost_details={
+                        "input": float(input_cost),
+                        "output": float(output_cost),
+                        "total": float(total_cost),
+                    },
+                )
+            except Exception:
+                # Langfuse must never break the LLM call. Log and continue.
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Failed to push cost to Langfuse generation observation",
+                    exc_info=True,
+                )
+
             return {
                 "content": content,
                 "model": litellm_model,
                 "usage": usage,
                 "latency_ms": latency_ms,
+                "cost": float(total_cost),
+                "input_cost": float(input_cost),
+                "output_cost": float(output_cost),
+                "total_cost": float(total_cost),
             }
         except (
             litellm.exceptions.APIConnectionError,
@@ -248,4 +334,12 @@ def traced_completion(
         "usage": result["usage"],
         "latency_ms": result["latency_ms"],
         "langfuse_trace_id": trace_id,
+        # Cost (USD) computed from token usage using the same rates as
+        # ``forge.agents.execution.compute_token_cost`` (VAL-GOV-009).
+        # Callers (e.g. execution.py) can access this directly; the cost
+        # is also pushed to the Langfuse generation observation.
+        "cost": result.get("total_cost", 0.0),
+        "input_cost": result.get("input_cost", 0.0),
+        "output_cost": result.get("output_cost", 0.0),
+        "total_cost": result.get("total_cost", 0.0),
     }
