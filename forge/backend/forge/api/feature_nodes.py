@@ -34,6 +34,7 @@ from forge.audit import (
     ACTION_APPROVED,
     ACTION_EXTRACTED,
     ACTION_REJECTED,
+    ACTION_UPDATED,
     ENTITY_FEATURE_NODE,
     log_event,
 )
@@ -49,6 +50,7 @@ from .feature_schemas import (
     ExtractResponse,
     FeatureNodeListItem,
     FeatureNodeOut,
+    FeatureNodeUpdate,
 )
 
 router = APIRouter(prefix="/api/feature-nodes", tags=["feature-nodes"])
@@ -509,3 +511,51 @@ async def _cascade_reject(session: AsyncSession, parent_id: UUID) -> list[UUID]:
             rejected.append(child_id)
             queue.append(child_id)
     return rejected
+
+
+# ---------------------------------------------------------------------------
+# PATCH /api/feature-nodes/{id}  (partial update — M7 collaboration)
+# ---------------------------------------------------------------------------
+@router.patch(
+    "/{node_id}",
+    response_model=FeatureNodeOut,
+    summary="Partially update a Feature Node (name, description, architectural_notes)",
+)
+async def patch_feature_node(
+    node_id: UUID,
+    payload: FeatureNodeUpdate,
+    session: AsyncSession = Depends(get_session),
+) -> FeatureNode:
+    """Partially update editable fields on a Feature Node.
+
+    Used by the M7 collaborative architectural-notes editor to persist
+    Yjs-edited content back to the canonical Forge Postgres record.
+    Only provided (non-None) fields are updated. An audit event is
+    logged with the changed fields.
+    """
+    node = await session.get(FeatureNode, node_id)
+    if node is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"feature_node {node_id} not found",
+        )
+    changed: dict[str, Any] = {}
+    for field in ("name", "description", "architectural_notes"):
+        val = getattr(payload, field)
+        if val is not None:
+            changed[field] = val
+    if changed:
+        await session.execute(
+            update(FeatureNode).where(FeatureNode.id == node_id).values(**changed)
+        )
+        await log_event(
+            session,
+            entity_type=ENTITY_FEATURE_NODE,
+            entity_id=node_id,
+            action=ACTION_UPDATED,
+            actor=payload.actor,
+            metadata={"changed_fields": list(changed.keys())},
+        )
+    await session.commit()
+    await session.refresh(node)
+    return node

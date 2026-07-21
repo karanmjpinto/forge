@@ -64,6 +64,43 @@ _MIGRATIONS: list[str] = [
     """,
     # Grant CRUD on approval_gates to forge_app (idempotent).
     "GRANT SELECT, INSERT, UPDATE, DELETE ON approval_gates TO forge_app",
+    # --- M7: Yjs document state persistence (VAL-COLLAB-012) ---
+    # The full Yjs update binary is stored per document name so the
+    # y-websocket server can restore document state after a restart.
+    """
+    CREATE TABLE IF NOT EXISTS yjs_documents (
+        doc_name VARCHAR(255) PRIMARY KEY,
+        state BYTEA NOT NULL,
+        state_vector BYTEA NOT NULL DEFAULT ''::bytea,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON yjs_documents TO forge_app",
+    # --- M7: Threaded comments on any node (VAL-COLLAB-005/006/011) ---
+    # entity_type ∈ {requirement, feature_node, work_order}. Threading via
+    # self-referential parent_comment_id (NULL for top-level comments).
+    """
+    CREATE TABLE IF NOT EXISTS comments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        entity_type VARCHAR(32) NOT NULL,
+        entity_id UUID NOT NULL,
+        parent_comment_id UUID REFERENCES comments(id) ON DELETE CASCADE,
+        author VARCHAR(255) NOT NULL,
+        body TEXT NOT NULL,
+        metadata JSONB,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS comments_entity_idx
+        ON comments (entity_type, entity_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS comments_parent_idx
+        ON comments (parent_comment_id) WHERE parent_comment_id IS NOT NULL
+    """,
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON comments TO forge_app",
 ]
 
 

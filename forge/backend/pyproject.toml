@@ -45,6 +45,10 @@ dependencies = [
     # SAST / QA
     "bandit>=1.7",
     "playwright>=1.44",
+    # Real-time collaboration (M7) — y-websocket protocol server
+    "ypy-websocket>=0.10",
+    "y-py>=0.6",
+    "websockets>=13",
 ]
 
 [dependency-groups]

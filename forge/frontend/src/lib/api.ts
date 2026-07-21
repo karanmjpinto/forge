@@ -140,6 +140,28 @@ export async function getFeatureNode(id: string): Promise<FeatureNode> {
   return handle<FeatureNode>(res);
 }
 
+/**Partially update a Feature Node (M7 collaboration). Only provided
+ * fields are updated; an audit event is logged with the changed fields.
+ * Used by the collaborative architectural-notes editor to persist
+ * Yjs-edited content back to the canonical Forge record.
+ */
+export async function updateFeatureNode(
+  id: string,
+  input: {
+    name?: string;
+    description?: string;
+    architectural_notes?: string;
+    actor?: string;
+  },
+): Promise<FeatureNode> {
+  const res = await fetch(`${API_BASE}/api/feature-nodes/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return handle<FeatureNode>(res);
+}
+
 /**Trigger LLM extraction of a Feature Node tree from an approved PRD.
 
 Returns a thread_id used to approve or reject the proposed tree via

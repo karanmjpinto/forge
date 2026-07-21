@@ -1,8 +1,14 @@
-import { PrdEditor } from "@/components/prd-editor";
+import { CollaborativePrdEditor } from "@/components/collab/collaborative-prd-editor";
 
 export const metadata = { title: "Edit PRD — Forge" };
 
-/**Edit existing PRD (VAL-REQ-030 lifecycle: edit + save).*/
+/**Edit existing PRD (VAL-REQ-030 lifecycle: edit + save).
+ *
+ * Uses the collaborative PRD editor (M7 — Multiplayer) so multiple
+ * users see each other's edits live with presence indicators and live
+ * cursors (VAL-COLLAB-001/003/004/008). Comments on the PRD are
+ * threaded (VAL-COLLAB-005/006/011).
+ */
 
 export default async function EditPrdPage(
   props: PageProps<"/requirements/[id]/edit">,
@@ -16,7 +22,7 @@ export default async function EditPrdPage(
           Update the PRD. Saving creates a new version (version increments).
         </p>
       </div>
-      <PrdEditor mode="edit" requirementId={id} />
+      <CollaborativePrdEditor mode="edit" requirementId={id} />
     </div>
   );
 }

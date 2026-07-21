@@ -10,6 +10,21 @@ const { getFeatureNode, listAuditEvents } = vi.hoisted(() => ({
 
 vi.mock("@/lib/api", () => ({ getFeatureNode, listAuditEvents }));
 
+// Mock collab components to avoid Yjs WebSocket connections in tests.
+vi.mock("@/components/collab/comment-list", () => ({
+  CommentList: () => null,
+}));
+vi.mock("@/components/collab/collaborative-feature-node", () => ({
+  CollaborativeArchitecturalNotes: ({
+    initialNotes,
+  }: {
+    nodeId: string;
+    initialNotes: string;
+  }) => (
+    <div data-testid="arch-notes">{initialNotes || "—"}</div>
+  ),
+}));
+
 function withProviders(node: React.ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },

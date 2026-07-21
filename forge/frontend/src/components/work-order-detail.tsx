@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { getFeatureNode, getWorkOrder } from "@/lib/api";
+import { CommentList } from "./collab/comment-list";
 
 const STATUS_STYLES: Record<string, string> = {
   pending: "bg-neutral-700 text-neutral-200",
@@ -158,6 +159,12 @@ export function WorkOrderDetail({ id }: { id: string }) {
         </h2>
         <p className="font-mono text-xs text-neutral-400">{wo.id}</p>
       </section>
+
+      <CommentList
+        entityType="work_order"
+        entityId={wo.id}
+        title="Comments on this Work Order"
+      />
     </div>
   );
 }

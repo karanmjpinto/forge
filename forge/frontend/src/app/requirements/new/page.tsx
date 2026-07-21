@@ -1,8 +1,13 @@
-import { PrdEditor } from "@/components/prd-editor";
+import { CollaborativePrdEditor } from "@/components/collab/collaborative-prd-editor";
 
 export const metadata = { title: "New PRD — Forge" };
 
-/**New PRD editor page (VAL-REQ-002/003/004/005).*/
+/**New PRD editor page (VAL-REQ-002/003/004/005).
+ *
+ * Uses the collaborative PRD editor. In create mode (no persisted id
+ * yet), real-time collaboration isn't available until the first save
+ * (since the Yjs document name is derived from the requirement id).
+ */
 
 export default function NewPrdPage() {
   return (
@@ -14,7 +19,7 @@ export default function NewPrdPage() {
           fields, and a required title.
         </p>
       </div>
-      <PrdEditor mode="create" />
+      <CollaborativePrdEditor mode="create" />
     </div>
   );
 }

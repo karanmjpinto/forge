@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { getFeatureNode, listAuditEvents } from "@/lib/api";
 import type { AuditEvent, FeatureNode } from "@/lib/types";
+import { CommentList } from "./collab/comment-list";
+import { CollaborativeArchitecturalNotes } from "./collab/collaborative-feature-node";
 
 const STATUS_LABEL: Record<string, string> = {
   proposed: "Proposed",
@@ -156,8 +158,11 @@ export function FeatureNodeDetail({ id, node: preloaded }: FeatureNodeDetailProp
           <dt className="text-xs font-medium uppercase tracking-wide text-neutral-500">
             Architectural Notes
           </dt>
-          <dd className="mt-1 whitespace-pre-wrap text-sm text-neutral-300">
-            {node.architectural_notes ?? "—"}
+          <dd className="mt-1">
+            <CollaborativeArchitecturalNotes
+              nodeId={node.id}
+              initialNotes={node.architectural_notes ?? ""}
+            />
           </dd>
         </div>
 
@@ -249,6 +254,12 @@ export function FeatureNodeDetail({ id, node: preloaded }: FeatureNodeDetailProp
         </h3>
         <AuditList nodeId={node.id} />
       </section>
+
+      <CommentList
+        entityType="feature_node"
+        entityId={node.id}
+        title="Comments on this Feature Node"
+      />
 
       <div>
         <Link

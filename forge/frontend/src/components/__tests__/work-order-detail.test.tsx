@@ -13,6 +13,11 @@ vi.mock("@/lib/api", () => ({
   getFeatureNode,
 }));
 
+// Mock CommentList to avoid Yjs/comments API calls in tests.
+vi.mock("@/components/collab/comment-list", () => ({
+  CommentList: () => null,
+}));
+
 function withProviders(node: React.ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },

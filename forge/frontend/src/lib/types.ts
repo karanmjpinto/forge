@@ -460,3 +460,47 @@ export interface WorkOrderApproveInput {
   branch?: string;
   comment?: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Comments (M7 — Multiplayer, VAL-COLLAB-005/006/011)
+// ---------------------------------------------------------------------------
+
+/**entity_type values for comment threads. Each node type (Requirement,
+ * FeatureNode, WorkOrder) supports threaded comments anchored to its
+ * UUID.*/
+
+export type CommentEntityType =
+  | "requirement"
+  | "feature_node"
+  | "work_order";
+
+/**A threaded comment. Top-level comments have `parent_comment_id =
+ * null`; replies point at their parent. The `replies` array is
+ * populated when comments are fetched with `?threaded=true` (the
+ * default).*/
+
+export interface Comment {
+  id: string;
+  entity_type: CommentEntityType;
+  entity_id: string;
+  parent_comment_id: string | null;
+  author: string;
+  body: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+  replies: Comment[];
+}
+
+/**POST /api/comments request body. `parent_comment_id` is omitted (or
+ * null) for top-level comments and set to the parent comment's UUID
+ * for threaded replies.*/
+
+export interface CommentCreateInput {
+  entity_type: CommentEntityType;
+  entity_id: string;
+  author: string;
+  body: string;
+  parent_comment_id?: string | null;
+  metadata?: Record<string, unknown> | null;
+}

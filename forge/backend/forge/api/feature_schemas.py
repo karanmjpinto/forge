@@ -76,3 +76,19 @@ class ApprovalResponse(BaseModel):
     rejected_node_ids: list[UUID] | None = None
     sync_results: list[dict[str, str | bool]] | None = None
     error: str | None = None
+
+
+class FeatureNodeUpdate(BaseModel):
+    """PATCH /api/feature-nodes/{id} request body — partial update of
+    editable fields (architectural_notes, description, name).
+
+    Used by the M7 collaborative architectural-notes editor to persist
+    Yjs-edited content back to the canonical Forge Postgres record.
+    All fields are optional; only provided fields are updated. The
+    `actor` field is recorded in the audit log.
+    """
+
+    name: str | None = None
+    description: str | None = None
+    architectural_notes: str | None = None
+    actor: str = Field(default="collab-user", description="User making the change")
