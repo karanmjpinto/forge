@@ -1,0 +1,77 @@
+diff --git a/items.py b/items.py
+index 98de73f..8b76467 100644
+--- a/items.py
++++ b/items.py
+@@ -36,3 +36,16 @@ class ItemStore:
+     def list_all(self) -> list[Item]:
+         """Return all items in the store (ordered by id)."""
+         return [self._items[k] for k in sorted(self._items)]
++
++
++def search_items(store: ItemStore, query: str) -> list[Item]:
++    """Return items whose name contains ``query`` (case-insensitive).
++
++    New feature added by Forge benchmark task 2. Returns a list of
++    matching items (empty list if no matches). The search is
++    case-insensitive and matches on substring.
++    """
++    if not query:
++        return []
++    q = query.lower()
++    return [item for item in store.list_all() if q in item.name.lower()]
+diff --git a/test_items.py b/test_items.py
+index cb23e92..7603116 100644
+--- a/test_items.py
++++ b/test_items.py
+@@ -8,7 +8,7 @@ existing tests (VAL-BENCH-014).
+ 
+ from __future__ import annotations
+ 
+-from items import ItemStore
++from items import ItemStore, search_items
+ 
+ 
+ def test_add_item_returns_item_with_id():
+@@ -47,3 +47,42 @@ def test_list_all_returns_all_items():
+     assert len(all_items) == 2
+     assert all_items[0].name == "Widget"
+     assert all_items[1].name == "Gadget"
++
++
++def test_search_items_finds_by_substring():
++    store = ItemStore()
++    store.add_item("Widget Pro", 10)
++    store.add_item("Gadget", 5)
++    store.add_item("Widget Lite", 3)
++    results = search_items(store, "widget")
++    assert len(results) == 2
++    names = {r.name for r in results}
++    assert names == {"Widget Pro", "Widget Lite"}
++
++
++def test_search_items_is_case_insensitive():
++    store = ItemStore()
++    store.add_item("Widget", 10)
++    results = search_items(store, "WIDGET")
++    assert len(results) == 1
++    assert results[0].name == "Widget"
++
++
++def test_search_items_empty_query_returns_empty():
++    store = ItemStore()
++    store.add_item("Widget", 10)
++    assert search_items(store, "") == []
++
++
++def test_search_items_no_match_returns_empty():
++    store = ItemStore()
++    store.add_item("Widget", 10)
++    assert search_items(store, "nonexistent") == []
++
++
++def test_search_items_does_not_regress_existing_functions():
++    """Existing functions must still work after the search feature is added."""
++    store = ItemStore()
++    added = store.add_item("Widget", 10)
++    assert store.get_item(added.id) is not None
++    assert search_items(store, "Widget") == [added]

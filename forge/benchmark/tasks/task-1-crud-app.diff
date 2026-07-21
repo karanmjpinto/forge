@@ -1,0 +1,193 @@
+diff --git a/app.py b/app.py
+new file mode 100644
+index 0000000..0494b13
+--- /dev/null
++++ b/app.py
+@@ -0,0 +1,105 @@
++"""CRUD application — produced by Forge benchmark task 1.
++
++A minimal FastAPI CRUD app with an in-memory store. Exposes create,
++read, update, and delete operations on `Item` resources via REST
++endpoints. Designed to be importable without a running server so the
++test suite can exercise the store directly.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Optional
++
++
++@dataclass
++class Item:
++    id: int
++    name: str
++    description: str
++
++
++@dataclass
++class ItemStore:
++    _items: dict[int, Item] = field(default_factory=dict)
++    _next_id: int = 1
++
++    def create(self, name: str, description: str) -> Item:
++        item = Item(id=self._next_id, name=name, description=description)
++        self._items[item.id] = item
++        self._next_id += 1
++        return item
++
++    def read(self, item_id: int) -> Optional[Item]:
++        return self._items.get(item_id)
++
++    def list_all(self) -> list[Item]:
++        return list(self._items.values())
++
++    def update(self, item_id: int, name: str | None = None, description: str | None = None) -> Optional[Item]:
++        item = self._items.get(item_id)
++        if item is None:
++            return None
++        if name is not None:
++            item.name = name
++        if description is not None:
++            item.description = description
++        return item
++
++    def delete(self, item_id: int) -> bool:
++        return self._items.pop(item_id, None) is not None
++
++
++# Module-level singleton store for the FastAPI app.
++store = ItemStore()
++
++
++def get_app():
++    """Build and return the FastAPI app (lazy import to keep tests light)."""
++    from fastapi import FastAPI, HTTPException
++    from pydantic import BaseModel
++
++    app = FastAPI(title="CRUD Benchmark App")
++
++    class ItemIn(BaseModel):
++        name: str
++        description: str
++
++    class ItemUpdate(BaseModel):
++        name: str | None = None
++        description: str | None = None
++
++    class ItemOut(BaseModel):
++        id: int
++        name: str
++        description: str
++
++    @app.post("/items", response_model=ItemOut, status_code=201)
++    def create_item(payload: ItemIn) -> ItemOut:
++        item = store.create(name=payload.name, description=payload.description)
++        return ItemOut(id=item.id, name=item.name, description=item.description)
++
++    @app.get("/items", response_model=list[ItemOut])
++    def list_items() -> list[ItemOut]:
++        return [ItemOut(id=i.id, name=i.name, description=i.description) for i in store.list_all()]
++
++    @app.get("/items/{item_id}", response_model=ItemOut)
++    def get_item(item_id: int) -> ItemOut:
++        item = store.read(item_id)
++        if item is None:
++            raise HTTPException(status_code=404, detail="Item not found")
++        return ItemOut(id=item.id, name=item.name, description=item.description)
++
++    @app.put("/items/{item_id}", response_model=ItemOut)
++    def update_item(item_id: int, payload: ItemUpdate) -> ItemOut:
++        item = store.update(item_id, name=payload.name, description=payload.description)
++        if item is None:
++            raise HTTPException(status_code=404, detail="Item not found")
++        return ItemOut(id=item.id, name=item.name, description=item.description)
++
++    @app.delete("/items/{item_id}", status_code=204)
++    def delete_item(item_id: int) -> None:
++        if not store.delete(item_id):
++            raise HTTPException(status_code=404, detail="Item not found")
++
++    return app
+diff --git a/test_app.py b/test_app.py
+new file mode 100644
+index 0000000..9cf04c9
+--- /dev/null
++++ b/test_app.py
+@@ -0,0 +1,76 @@
++"""Tests for the CRUD benchmark app (task 1).
++
++Exercises the in-memory ItemStore directly (no HTTP server required)
++to verify create, read, update, and delete operations work as specified
++in the PRD (VAL-BENCH-013).
++"""
++
++from __future__ import annotations
++
++from app import ItemStore
++
++
++def test_create():
++    store = ItemStore()
++    item = store.create("Widget", "A widget")
++    assert item.id == 1
++    assert item.name == "Widget"
++    assert item.description == "A widget"
++
++
++def test_read():
++    store = ItemStore()
++    created = store.create("Widget", "A widget")
++    fetched = store.read(created.id)
++    assert fetched is not None
++    assert fetched.name == "Widget"
++
++
++def test_read_missing_returns_none():
++    store = ItemStore()
++    assert store.read(999) is None
++
++
++def test_list_all():
++    store = ItemStore()
++    store.create("A", "a")
++    store.create("B", "b")
++    assert len(store.list_all()) == 2
++
++
++def test_update():
++    store = ItemStore()
++    item = store.create("Widget", "A widget")
++    updated = store.update(item.id, name="Gadget")
++    assert updated is not None
++    assert updated.name == "Gadget"
++    assert updated.description == "A widget"  # unchanged
++
++
++def test_update_missing_returns_none():
++    store = ItemStore()
++    assert store.update(999, name="X") is None
++
++
++def test_delete():
++    store = ItemStore()
++    item = store.create("Widget", "A widget")
++    assert store.delete(item.id) is True
++    assert store.read(item.id) is None
++
++
++def test_delete_missing_returns_false():
++    store = ItemStore()
++    assert store.delete(999) is False
++
++
++def test_full_crud_lifecycle():
++    """End-to-end CRUD lifecycle: create → read → update → delete."""
++    store = ItemStore()
++    created = store.create("Widget", "A widget")
++    fetched = store.read(created.id)
++    assert fetched is not None
++    store.update(created.id, name="Gadget")
++    assert store.read(created.id).name == "Gadget"
++    assert store.delete(created.id) is True
++    assert store.read(created.id) is None

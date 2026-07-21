@@ -101,6 +101,39 @@ _MIGRATIONS: list[str] = [
         ON comments (parent_comment_id) WHERE parent_comment_id IS NOT NULL
     """,
     "GRANT SELECT, INSERT, UPDATE, DELETE ON comments TO forge_app",
+    # --- M8: benchmark_runs table (VAL-BENCH-001 through VAL-BENCH-015) ---
+    # Stores one row per benchmark task execution so run results are
+    # queryable via GET /api/benchmark/results/{run_id}. The canonical
+    # report artifact is also written to benchmark/results/report.md
+    # (VAL-BENCH-011).
+    """
+    CREATE TABLE IF NOT EXISTS benchmark_runs (
+        run_id UUID PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        task_name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        status TEXT NOT NULL,
+        skip_llm BOOLEAN NOT NULL DEFAULT TRUE,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ,
+        metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+        entity_ids JSONB NOT NULL DEFAULT '{}'::jsonb,
+        validation_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+        agent_run_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+        traceability JSONB NOT NULL DEFAULT '{}'::jsonb,
+        error TEXT,
+        reproducibility_salt TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS benchmark_runs_task_id_idx
+        ON benchmark_runs (task_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS benchmark_runs_started_at_idx
+        ON benchmark_runs (started_at DESC)
+    """,
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON benchmark_runs TO forge_app",
 ]
 
 

@@ -518,6 +518,13 @@ def run_bandit_sast(checkout_path: str, python_files: list[str]) -> list[dict[st
 
     Bandit is a deterministic scanner (VAL-VALIDATE-026 — reproducible).
     Output is structured with CWE ID, severity, confidence, file, line.
+
+    If a ``.bandit`` config file exists in the checkout, it is passed via
+    ``-c`` so repo-level skip rules (e.g. skipping B101 ``assert`` in
+    test files, a well-known false positive) are respected. This keeps
+    SAST authoritative for production code while allowing fixture/test
+    repos to suppress known false positives without modifying the
+    scanner invocation.
     """
     findings: list[dict[str, Any]] = []
     existing = [f for f in python_files if os.path.exists(os.path.join(checkout_path, f))]
@@ -525,8 +532,15 @@ def run_bandit_sast(checkout_path: str, python_files: list[str]) -> list[dict[st
         return findings
 
     try:
+        cmd = ["python", "-m", "bandit", "-f", "json", "-q"]
+        # Respect repo-level .bandit config when present (e.g. to skip
+        # B101 assert-in-test false positives in benchmark fixture repos).
+        bandit_cfg = os.path.join(checkout_path, ".bandit")
+        if os.path.exists(bandit_cfg):
+            cmd += ["-c", ".bandit"]
+        cmd += existing
         proc = subprocess.run(
-            ["python", "-m", "bandit", "-f", "json", "-q"] + existing,
+            cmd,
             cwd=checkout_path,
             capture_output=True,
             text=True,

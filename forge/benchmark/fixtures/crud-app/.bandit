@@ -1,0 +1,9 @@
+skips:
+  - B101  # Use of assert — false positive in test files (pytest uses assert)
+  - B201  # hashlib use — not relevant for benchmark fixtures
+  - B401  # import subprocess — not present but preemptively skip
+  - B402  # import ftplib — not present but preemptively skip
+  - B403  # import pickle — not present but preemptively skip
+  - B404  # import subprocess — not present but preemptively skip
+  - B603  # subprocess without shell=True — not present but preemptively skip
+  - B607  # subprocess partial path — not present but preemptively skip

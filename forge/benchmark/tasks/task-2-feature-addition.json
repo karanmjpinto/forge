@@ -1,0 +1,49 @@
+{
+  "task_id": "task-2-feature-addition",
+  "name": "Feature Addition to Existing Repo",
+  "category": "feature_addition",
+  "description": "Add a `search_items` feature to an existing ItemStore repository. The agent must add the new function, its tests, and ensure existing functionality is not regressed (VAL-BENCH-014).",
+  "prd": {
+    "title": "Add search_items Feature to ItemStore",
+    "content": "# Add search_items Feature to ItemStore\n\n## Overview\nThe existing `items.py` module provides an `ItemStore` with `add_item`, `get_item`, and `list_all` methods. Add a new `search_items(store, query)` function that filters items by a case-insensitive substring match on the name.\n\n## Functional Requirements\n- FR-1: `search_items(store, query)` returns a list of Items whose name contains `query` (case-insensitive).\n- FR-2: An empty query returns an empty list.\n- FR-3: No match returns an empty list.\n- FR-4: The search is case-insensitive (e.g., `WIDGET` matches `Widget`).\n\n## Non-Functional Requirements\n- Existing `add_item`, `get_item`, and `list_all` functions must continue to work unchanged (no regressions).\n- New tests must be added covering: substring match, case insensitivity, empty query, no match, and a no-regression assertion for existing functions.\n\n## Success Criteria\n- `pytest test_items.py` passes with all existing tests PLUS new search tests (at least 10 total).\n- No existing test is modified or removed.",
+    "structured_fields": {
+      "goals": [
+        "Add search_items function with case-insensitive substring matching",
+        "Add tests for the new feature",
+        "No regressions to existing functions"
+      ],
+      "non_goals": [
+        "Fuzzy matching",
+        "Search across description field"
+      ],
+      "success_metrics": [
+        "All existing tests still pass",
+        "New search tests pass",
+        "At least 5 new test cases"
+      ],
+      "constraints": [
+        "Do not modify existing function signatures",
+        "Python 3.12"
+      ]
+    }
+  },
+  "target_repo": "fixtures/feature-repo",
+  "is_web_app": false,
+  "expected_output": {
+    "criteria": [
+      "search_items function added with case-insensitive substring matching",
+      "Tests for search_items added (at least 5 new cases)",
+      "Existing tests still pass (no regressions)"
+    ],
+    "regression_test_required": false,
+    "min_test_count": 10
+  },
+  "success_validation": {
+    "method": "pytest",
+    "test_dir": ".",
+    "test_files": ["test_items.py"],
+    "expected_status": "pass",
+    "no_regressions": true
+  },
+  "pre_baked_diff_file": "task-2-feature-addition.diff"
+}

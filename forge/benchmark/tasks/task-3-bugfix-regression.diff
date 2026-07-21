@@ -1,0 +1,50 @@
+diff --git a/calculator.py b/calculator.py
+index 34b7754..e3d8a67 100644
+--- a/calculator.py
++++ b/calculator.py
+@@ -29,8 +29,11 @@ def multiply(a: float, b: float) -> float:
+ 
+ 
+ def divide(a: float, b: float) -> float:
+-    # BUG: no zero-division guard. The caller gets an unhandled
+-    # ZeroDivisionError with no context, and downstream state can
+-    # be left inconsistent. The fix should raise a clear, documented
+-    # ZeroDivisionError with a helpful message.
++    """Divide ``a`` by ``b``.
++
++    Raises:
++        ZeroDivisionError: with a helpful message if ``b`` is zero.
++    """
++    if b == 0:
++        raise ZeroDivisionError("division by zero is not allowed")
+     return a / b
+diff --git a/test_calculator.py b/test_calculator.py
+index dd7ecfa..091ac0c 100644
+--- a/test_calculator.py
++++ b/test_calculator.py
+@@ -27,3 +27,25 @@ def test_multiply():
+ 
+ def test_divide():
+     assert divide(10, 2) == 5.0
++
++
++def test_divide_by_zero_regression():
++    """Regression test for the original divide-by-zero bug (VAL-BENCH-015).
++
++    The original ``divide`` did not guard against zero and raised
++    Python's default ``ZeroDivisionError("division by zero")``. The fix
++    raises a ``ZeroDivisionError`` with the custom message
++    ``"division by zero is not allowed"``.
++
++    Reverting the fix (removing the ``if b == 0`` guard) causes this
++    test to FAIL because Python's default message
++    ``"division by zero"`` does not equal the expected custom message
++    ``"division by zero is not allowed"``.
++    """
++    import pytest
++    with pytest.raises(ZeroDivisionError) as exc_info:
++        divide(10, 0)
++    assert str(exc_info.value) == "division by zero is not allowed", (
++        f"divide() must raise ZeroDivisionError with the custom message "
++        f"'division by zero is not allowed', got '{exc_info.value}'"
++    )

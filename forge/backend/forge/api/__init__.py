@@ -27,6 +27,7 @@ from forge.observability.middleware import install_otel_middleware
 from .agent_runs import router as agent_runs_router
 from .approval_gates import router as approval_gates_router
 from .audit import router as audit_router
+from .benchmark import router as benchmark_router
 from .comments import router as comments_router
 from .feature_nodes import router as feature_nodes_router
 from .indexing import router as indexing_router
@@ -104,3 +105,4 @@ app.include_router(indexing_router)
 app.include_router(trace_router)
 app.include_router(approval_gates_router)
 app.include_router(comments_router)
+app.include_router(benchmark_router)

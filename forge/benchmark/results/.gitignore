@@ -1,0 +1,3 @@
+# Per-run JSON result files are transient artifacts.
+# Only the generated comparison report (report.md) is tracked in git.
+*.json

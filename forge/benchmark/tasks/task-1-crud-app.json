@@ -1,0 +1,48 @@
+{
+  "task_id": "task-1-crud-app",
+  "name": "CRUD App from PRD",
+  "category": "crud_app",
+  "description": "Build a working CRUD application from a one-paragraph PRD. The agent must produce a runnable Python application with create, read, update, and delete operations functioning as specified in the PRD, plus a test suite exercising all four operations end-to-end.",
+  "prd": {
+    "title": "CRUD Item Manager App",
+    "content": "# CRUD Item Manager App\n\n## Overview\nBuild a minimal Python CRUD application that manages `Item` resources (id, name, description) through an in-memory store. The app must expose create, read, update, and delete operations and ship a pytest test suite that exercises the full CRUD lifecycle.\n\n## Functional Requirements\n- FR-1: `create(name, description)` returns a new Item with a unique incrementing id.\n- FR-2: `read(item_id)` returns the Item or None if not found.\n- FR-3: `list_all()` returns all items ordered by id.\n- FR-4: `update(item_id, name=None, description=None)` updates only the provided fields and returns the updated Item (or None if not found).\n- FR-5: `delete(item_id)` removes the Item and returns True; returns False if the item did not exist.\n- FR-6: A FastAPI HTTP wrapper exposing POST/GET/PUT/DELETE endpoints under `/items`.\n\n## Non-Functional Requirements\n- The store must be importable without a running HTTP server so tests can exercise it directly.\n- All operations must be deterministic and side-effect-free across fresh store instances.\n\n## Success Criteria\n- `pytest test_app.py` passes with at least 8 test cases covering create, read, update, delete, and the full lifecycle.\n- The FastAPI app builder is importable and constructs a valid ASGI app.",
+    "structured_fields": {
+      "goals": [
+        "Working CRUD app with in-memory store",
+        "FastAPI HTTP wrapper",
+        "Pytest suite covering full CRUD lifecycle"
+      ],
+      "non_goals": [
+        "Persistent database storage",
+        "Authentication or authorization"
+      ],
+      "success_metrics": [
+        "All pytest cases pass",
+        "All four CRUD operations functional"
+      ],
+      "constraints": [
+        "Python 3.12",
+        "FastAPI + Pydantic for HTTP layer",
+        "No external dependencies beyond FastAPI/Pydantic"
+      ]
+    }
+  },
+  "target_repo": "fixtures/crud-app",
+  "is_web_app": false,
+  "expected_output": {
+    "criteria": [
+      "Runnable Python CRUD application with create/read/update/delete operations",
+      "pytest suite covering all four CRUD operations and the full lifecycle",
+      "FastAPI app builder importable without a running server"
+    ],
+    "regression_test_required": false,
+    "min_test_count": 8
+  },
+  "success_validation": {
+    "method": "pytest",
+    "test_dir": ".",
+    "test_files": ["test_app.py"],
+    "expected_status": "pass"
+  },
+  "pre_baked_diff_file": "task-1-crud-app.diff"
+}

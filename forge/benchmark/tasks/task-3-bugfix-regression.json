@@ -1,0 +1,51 @@
+{
+  "task_id": "task-3-bugfix-regression",
+  "name": "Bug Fix with Regression Test",
+  "category": "bugfix_regression",
+  "description": "Fix a latent divide-by-zero bug in the Calculator module and add a regression test that would catch the original bug if it ever regresses (VAL-BENCH-015).",
+  "prd": {
+    "title": "Fix divide-by-zero Bug in Calculator + Add Regression Test",
+    "content": "# Fix divide-by-zero Bug in Calculator + Add Regression Test\n\n## Overview\nThe `calculator.py` module has a latent bug: `divide(a, b)` does not guard against `b == 0`. Calling `divide(10, 0)` raises Python's default `ZeroDivisionError(\"division by zero\")` with no helpful context. The fix must raise a clear, documented `ZeroDivisionError` with a custom message, AND add a regression test that would catch the original bug if it ever regresses.\n\n## Functional Requirements\n- FR-1: `divide(a, 0)` must raise `ZeroDivisionError` with the custom message `\"division by zero is not allowed\"`.\n- FR-2: `divide(a, b)` for `b != 0` must return `a / b` unchanged.\n- FR-3: A regression test `test_divide_by_zero_regression` must be added that asserts the EXACT custom message.\n\n## Non-Functional Requirements\n- Reverting the fix (removing the `if b == 0` guard) must cause the regression test to FAIL, proving the test actually catches the bug.\n- Existing tests (`test_add`, `test_subtract`, `test_multiply`, `test_divide`) must continue to pass.\n\n## Success Criteria\n- `pytest test_calculator.py` passes with all existing tests PLUS the new regression test (at least 5 total).\n- Reverting the bug fix causes `test_divide_by_zero_regression` to fail.",
+    "structured_fields": {
+      "goals": [
+        "Fix divide-by-zero bug with custom error message",
+        "Add regression test that catches the original bug",
+        "No regressions to existing calculator functions"
+      ],
+      "non_goals": [
+        "Changing the return type of divide",
+        "Adding new arithmetic operations"
+      ],
+      "success_metrics": [
+        "All tests pass including regression test",
+        "Reverting fix causes regression test to fail",
+        "Custom error message is asserted exactly"
+      ],
+      "constraints": [
+        "Python 3.12",
+        "Do not change existing test cases"
+      ]
+    }
+  },
+  "target_repo": "fixtures/bugfix-repo",
+  "is_web_app": false,
+  "expected_output": {
+    "criteria": [
+      "divide function guards against zero with custom ZeroDivisionError message",
+      "Regression test test_divide_by_zero_regression added",
+      "Reverting the fix causes the regression test to fail",
+      "Existing tests still pass"
+    ],
+    "regression_test_required": true,
+    "regression_test_name": "test_divide_by_zero_regression",
+    "min_test_count": 5
+  },
+  "success_validation": {
+    "method": "pytest",
+    "test_dir": ".",
+    "test_files": ["test_calculator.py"],
+    "expected_status": "pass",
+    "regression_revert_check": true
+  },
+  "pre_baked_diff_file": "task-3-bugfix-regression.diff"
+}
